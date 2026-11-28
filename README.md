@@ -14,6 +14,13 @@ plane that injects faults and records their ground truth. An operator dashboard 
 FastAPI agent API) shows each investigation as it happens and is where a person approves or
 rejects the proposed action.
 
+![An investigation waiting at the approval gate: the diagnosis and its evidence on the left, the proposed rollback of orders from 1.8.4 to 1.8.3 on the right](docs/screenshots/approval-gate.png)
+
+*An investigation held at the approval gate. Each piece of evidence links to the tool call it
+came from, and the card states the proposed rollback as the version change, the deploy it undoes
+and the config it restores. Captured from the simulated telemetry backend with the scripted
+playbook model (`fake:playbook`), so no LLM was called.*
+
 ## Architecture
 
 ```mermaid
@@ -58,13 +65,19 @@ The full design, including the evaluation methodology, is in [docs/DESIGN.md](do
 
 ## Quick start
 
-Requirements: Python 3.13, Docker with Compose v2 (the stack needs about 1 GB of RAM), `make`.
+Requirements: Python 3.13, Docker with Compose v2 (the containers' memory limits add up to
+1.5 GiB), `make`.
 
 ```bash
 make install     # .venv with pinned dependencies
 make test        # unit tests; no Docker or API key needed
 make eval-fake   # deterministic benchmark: simulated telemetry + playbook model
 ```
+
+[CI](.github/workflows/ci.yml) runs the same tests and benchmark for pushes to `main` and for pull
+requests, along with the dashboard's tests and the image builds. Its run on `main` at fb42415
+(2026-11-28) passed 207 unit tests (4 integration tests skip without the stack), 79 agent API
+tests, 75 Vitest tests and 6 Playwright smoke tests.
 
 Run the demo system and investigate a real injected fault:
 
@@ -101,11 +114,11 @@ The dashboard runs investigations and is where their proposed actions get approv
 Everything in Docker (the stack, the agent API on :8180, the dashboard on :8100):
 
 ```bash
-make dashboard-up      # about 1 GB of memory for the whole stack
+make dashboard-up      # memory limits add up to 2.3 GiB with the API, dashboard and Jaeger
 open http://localhost:8100
 ```
 
-1. In **Demo: inject a fault**, pick *Bad config deploy* on *orders* and inject it. The control
+1. In **Inject a demo fault**, pick *Bad config deploy* on *orders* and inject it. The control
    plane records the ground truth; the agent never sees it.
 2. Wait about a minute for the symptoms to reach metrics and logs, then start an investigation
    of *Checkout error rate above SLO* fired on storefront.
@@ -114,13 +127,25 @@ open http://localhost:8100
 4. Approve the rollback. The demo panel then shows the fault as resolved by the rollback.
    Rejecting instead ends the investigation without executing anything.
 
+![The incident list with one investigation waiting for a decision above a rejected and an executed one, next to the form that starts an investigation](docs/screenshots/incident-list.png)
+
+*The incident list puts investigations that wait for a decision first. Simulated telemetry
+backend, scripted playbook model (`fake:playbook`).*
+
+![The end of an investigation timeline: the last tool calls, the diagnosis and the approval gate, with the decision card beside them](docs/screenshots/investigation-timeline.png)
+
+*The end of the timeline: the last tool calls with their arguments and result summaries, the
+diagnosis, and the approval gate holding `rollback_deploy` until someone decides. Simulated
+telemetry backend, scripted playbook model (`fake:playbook`).*
+
 Without an API key the agent API uses the rule-based playbook (`fake:playbook`), which the
 dashboard labels as a baseline, not an LLM. With `GROQ_API_KEY` in `.env`, it uses
 `openai/gpt-oss-120b` and still offers the playbook for comparison. Investigations and
 pending approvals survive restarts of the API; `make down` removes them with the other volumes.
 A run cut off by a restart before the approval gate resumes from its last checkpoint (those
 steps are read-only); one cut off while applying an approved action is marked failed, never
-retried.
+retried. `OPSPILOT_MAX_RESUMES` (default 1) caps how often one run is picked up again, so a run
+that keeps bringing the API down is marked failed instead.
 
 For development, run the API and the dashboard on the host against `make up`:
 
@@ -133,8 +158,9 @@ make api-test ui-test ui-e2e   # pytest; lint, types, Vitest; Playwright smoke t
 
 ### Access control
 
-Off by default, so the local demo needs no setup. To turn it on, create a key per person and
-give the API the printed entries (it stores only their SHA-256 digests):
+Off by default, so the local demo needs no setup; a decision is then recorded under whatever
+name was typed, and the dashboard marks that name as not verified. To turn it on, create a key
+per person and give the API the printed entries (it stores only their SHA-256 digests):
 
 ```bash
 .venv/bin/python -m opspilot_api.keys new alice approver
@@ -154,13 +180,13 @@ OPSPILOT_API_KEYS=alice:approver:<digest>,olly:operator:<digest>
 Clients send `Authorization: Bearer <key>`; `/health` stays open. In the dashboard, paste the
 key into the field in the header. The dashboard checks it against the API, keeps it in an
 httpOnly cookie and sends it on as a bearer header, so it also covers the live event stream.
+The decision panel then names the reviewer from the key and disables Approve and Reject for
+keys without the approver role.
 
 With keys set, a caller without one is refused by default. `OPSPILOT_ANONYMOUS_ROLE=viewer`
 (or `operator`) lets such callers in with that role instead, for a shared demo that anyone may
 watch while only named approvers can let the agent act. `approver` is refused there at startup,
 since it would make the keys pointless. A wrong key is still a 401.
-The decision panel then names the reviewer from the key and disables Approve and Reject for
-keys without the approver role.
 
 ## Tracing
 
@@ -188,13 +214,18 @@ exported, so nothing here needs a trace backend running: unit tests and CI are u
 
 ## Kubernetes
 
-[deploy/kubernetes](deploy/kubernetes/README.md) runs the same stack on a cluster (kind for a
-laptop): the demo system, Prometheus, the agent API and the dashboard, with Loki in place of the
-Docker socket. Grafana Alloy reads the services' pod logs through the Kubernetes API and ships
-them to Loki, and the MCP server queries Loki (`OPSPILOT_LOG_BACKEND=loki`). Every pod runs as
-non-root with a read-only root filesystem and memory limits. `make k8s-check` renders the
-manifests and validates them with kubeconform, and `tests/deploy` checks that they agree with the
-compose stack and with what the agent expects.
+[deploy/kubernetes](deploy/kubernetes/README.md) has Kustomize manifests for the same stack on a
+cluster (kind for a laptop): the demo system, Prometheus, Jaeger, the agent API and the
+dashboard, with Loki in place of the Docker socket. Grafana Alloy reads the services' pod logs
+through the Kubernetes API and ships them to Loki, and the MCP server queries Loki
+(`OPSPILOT_LOG_BACKEND=loki`). Every pod is set to run as non-root with a read-only root
+filesystem and a memory limit. `make k8s-check` renders the manifests and validates them with
+kubeconform (in CI), and `tests/deploy` checks that they agree with the compose stack and with
+what the agent expects.
+
+Those checks are static. The manifests have never been applied to a real cluster, kind
+included. The Loki log backend has not been tested against a real Loki either: its unit tests
+answer its `query_range` requests with canned responses.
 
 ## Cost per incident
 
@@ -240,7 +271,11 @@ Two environments share the same runner:
 
 - **Simulated** (`make eval-fake`, used in CI): the MCP server generates deterministic telemetry
   that mirrors each fault's signature, and the playbook model follows a fixed runbook. This
-  checks the harness end to end without Docker or a key. Its numbers are not benchmark results.
+  checks the harness end to end without Docker or a key, and CI fails if the playbook misses a
+  single root cause (`--fail-under 1.0`). At fb42415 (2026-11-28) it found the root cause in all
+  28 scenarios, with 86% tool-call precision and 4.0 model turns on average, and all 6 approved
+  rollbacks resolved their fault. Those numbers check the harness; they are not benchmark
+  results.
 - **Live** (`make eval`): the Docker stack with real fault injection and a real model.
   `make eval-baseline` runs the playbook model against the live stack as a non-LLM baseline.
   Start the stack about ten minutes before a run so every metric window has a clean baseline.
@@ -276,7 +311,8 @@ the model, date, commit and number of repetitions.
   and the reviewer on the record is the key's name. Without keys it runs open for the local
   demo and marks every decision as unauthenticated. In Docker the API mounts the Docker socket
   to read container logs, which is fine for a local demo only; with `OPSPILOT_LOG_BACKEND=loki`
-  the MCP server reads logs from Loki instead and needs no access to the Docker daemon.
+  the MCP server reads logs from Loki instead and needs no access to the Docker daemon (that
+  backend has not been tested against a real Loki yet).
 - The model never writes PromQL, shell commands or URLs; every tool argument is an enum or a
   bounded value, and tool output is truncated before it reaches the model.
 - API keys come from `.env` and are not passed to the MCP server process.
@@ -292,9 +328,10 @@ the model, date, commit and number of repetitions.
 - [x] M6 Agent observability: an OpenTelemetry trace per investigation (model and tool calls,
   the approval wait), propagated into the demo system, a Jaeger backend in docker compose, and
   cost per incident in the API, the dashboard and the benchmark
-- [ ] M7 Kubernetes and cloud: Kustomize manifests for the whole stack with Loki and Grafana
-  Alloy for logs are done ([deploy/kubernetes](deploy/kubernetes/README.md)); a kind run and a
-  cloud deployment are next
+- [ ] M7 Kubernetes and cloud: Kustomize manifests for the whole stack, with Loki and Grafana
+  Alloy for logs and Jaeger for traces, are written and validated in CI
+  ([deploy/kubernetes](deploy/kubernetes/README.md)) but have never been applied to a cluster;
+  a kind run, a check against a real Loki and a cloud deployment are next
 
 See the milestone details in [docs/DESIGN.md](docs/DESIGN.md#7-milestones).
 
@@ -307,7 +344,7 @@ ui/                        dashboard (Next.js): pages, components, Vitest and Pl
 mcp-servers/opspilot_mcp/  MCP server, metric catalog, log search, live and simulated backends
 evals/                     scenarios, pricing, runner, scorer, reports
 demo-system/               docker compose, Python services, Spring Boot orders, Prometheus
-deploy/kubernetes/         Kustomize manifests for a cluster (Loki and Alloy for logs)
+deploy/kubernetes/         Kustomize manifests (Loki and Alloy for logs); validated, never applied
 observability/             shared OpenTelemetry setup used by the agent, the API and the MCP server
 tests/                     unit tests; tests/integration runs only when the stack is up
 docs/DESIGN.md             design and evaluation methodology
