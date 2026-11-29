@@ -76,6 +76,8 @@ spec:
               value: http://control-plane:8080
             - name: OPSPILOT_SERVICE_URLS
               value: storefront=http://storefront:8080,orders=http://orders:8080,payments=http://payments:8080
+            - name: OPSPILOT_POSTGRES_ADDRESS
+              value: postgres:5432
             - name: OPSPILOT_LOG_BACKEND
               value: loki
             - name: OPSPILOT_LOKI_URL

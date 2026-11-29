@@ -18,7 +18,7 @@ from opentelemetry import trace
 from pydantic import Field
 
 from opspilot_mcp.backends.base import TelemetryBackend
-from opspilot_mcp.catalog import SERVICES, ServiceName
+from opspilot_mcp.catalog import COMPONENTS, ComponentName, ServiceName
 from opspilot_mcp.logsearch import search_logs as run_log_search
 from opspilot_mcp.metrics import METRICS, MetricName, summarize_metric
 from opspilot_mcp.models import BackendError, LogLevel
@@ -33,7 +33,7 @@ DESTRUCTIVE = ToolAnnotations(
 WRITE_TOOLS = frozenset({"rollback_deploy"})
 
 INSTRUCTIONS = (
-    "Observability tools for the OpsPilot demo system (storefront -> orders -> postgres, "
+    "Observability tools for the OpsPilot demo system (storefront -> orders -> postgres and "
     "payments). Start broad (health, recent deploys), then narrow down with metrics and logs. "
     "rollback_deploy changes production state and must only be called after human approval."
 )
@@ -65,30 +65,32 @@ def build_server(
         )
 
     @mcp.tool(annotations=READ_ONLY)
-    async def get_service_health(service: ServiceName | None = None) -> CallToolResult:
+    async def get_service_health(service: ComponentName | None = None) -> CallToolResult:
         """Health check results: status (healthy, unhealthy, unreachable), HTTP status,
         latency, running version, failing components and declared dependencies.
 
-        Omit `service` to check every service at once.
+        Omit `service` to check every service and the postgres database at once.
         """
         args = json.dumps({"service": service})
         with tool_span("get_service_health", **{"opspilot.tool.args": args}):
-            targets = [service] if service else list(SERVICES)
+            targets = [service] if service else list(COMPONENTS)
             reports = [await backend.health(s) for s in targets]
             return _result({"services": [r.model_dump(exclude_none=True) for r in reports]})
 
     @mcp.tool(annotations=READ_ONLY)
     async def query_metric(
-        service: ServiceName,
+        service: ComponentName,
         metric: MetricName,
         window_minutes: Annotated[int, Field(ge=5, le=60)] = 15,
     ) -> CallToolResult:
         """Summarize one metric for a service over the last `window_minutes`.
 
-        Metrics: request_rate (req/s), error_rate (share of 5xx, 0-1), latency_p50/p95/p99
+        Services: request_rate (req/s), error_rate (share of 5xx, 0-1), latency_p50/p95/p99
         (ms), upstream_error_rate and upstream_latency_p95 (outbound calls, per dependency),
-        db_pool_active and db_pool_pending (orders only), memory_used_mb (MB), up (1 if
-        Prometheus can scrape it).
+        db_pool_active and db_pool_pending (orders' connection pool), memory_used_mb (MB).
+        postgres (the database server): pg_connections, pg_lock_waits (sessions waiting for a
+        lock another session holds), pg_longest_transaction_s (age of the oldest open
+        transaction). Any: up (1 if it answers or can be scraped).
         Returns latest, baseline (median of the first half of the window), min, max, trend
         and a few points.
         """
@@ -112,7 +114,8 @@ def build_server(
         trace_id: Annotated[str | None, Field(pattern="^[0-9a-f]{32}$")] = None,
         limit: Annotated[int, Field(ge=1, le=25)] = 8,
     ) -> CallToolResult:
-        """Search a service's structured logs.
+        """Search a service's structured logs. postgres has no logs here: its errors show up
+        in the logs of orders, its only client.
 
         `query` is a case-insensitive substring matched against message, error type and stack
         trace. `level` is a minimum level (WARN includes ERROR). `trace_id` follows one request

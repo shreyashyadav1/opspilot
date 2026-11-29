@@ -1,7 +1,9 @@
 """LiveBackend against stubbed HTTP endpoints and a stub docker CLI (no stack needed)."""
 
+import asyncio
 import json
 import stat
+import struct
 
 import httpx
 import pytest
@@ -174,8 +176,11 @@ async def test_unknown_services_never_reach_a_log_backend():
     def loki(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no request expected")
 
-    with pytest.raises(BackendError, match="unknown service"):
+    with pytest.raises(BackendError, match="no logs for"):
         await _loki_backend(loki).log_entries('x"} or {job=~".+', 15)
+    # The database is in the catalog but has no logs here; it never reaches Loki either.
+    with pytest.raises(BackendError, match="no logs for"):
+        await _loki_backend(loki).log_entries("postgres", 15)
 
 
 @pytest.mark.parametrize(
@@ -205,3 +210,49 @@ def test_log_backend_settings_from_env(monkeypatch):
     )
     monkeypatch.delenv("OPSPILOT_LOG_BACKEND")
     assert LiveSettings.from_env().log_backend == "docker"
+
+
+async def _probe(reply: bytes | None) -> tuple[str, list[bytes]]:
+    """A fake server that answers the first packet with `reply`, or never listens at all."""
+    received: list[bytes] = []
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        received.append(await reader.readexactly(8))
+        writer.write(reply or b"")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    if reply is None:
+        server.close()
+        await server.wait_closed()
+    address = f"127.0.0.1:{port}"
+    async with server:
+        backend = LiveBackend(LiveSettings(postgres_address=address), client=httpx.AsyncClient())
+        report = await backend.health("postgres")
+        await backend.aclose()
+    return report.status, received
+
+
+@pytest.mark.parametrize(
+    ("reply", "status"),
+    [(b"N", "healthy"), (b"S", "healthy"), (b"E", "unhealthy"), (None, "unreachable")],
+)
+async def test_postgres_health_is_a_protocol_probe_without_credentials(reply, status):
+    result, received = await _probe(reply)
+    assert result == status
+    if reply is not None:
+        # An SSLRequest: length 8 and code 80877103, sent before any login.
+        assert received == [struct.pack("!ii", 8, 80877103)]
+
+
+async def test_postgres_metrics_say_they_are_not_collected_instead_of_no_data(backend):
+    for metric in ("pg_lock_waits", "up"):
+        with pytest.raises(BackendError, match="not collected in this stack"):
+            await backend.metric_series("postgres", metric, 15)
+
+
+def test_postgres_address_is_validated_at_startup():
+    with pytest.raises(ValueError, match="host:port"):
+        LiveSettings(postgres_address="postgres")

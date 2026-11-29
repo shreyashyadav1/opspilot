@@ -40,7 +40,27 @@ async def test_tools_are_annotated_read_only_or_destructive(server):
 async def test_health_of_all_services(server):
     error, payload = await call(server, "get_service_health", {})
     assert not error
-    assert [s["service"] for s in payload["services"]] == ["storefront", "orders", "payments"]
+    services = [s["service"] for s in payload["services"]]
+    assert services == ["storefront", "orders", "payments", "postgres"]
+
+
+async def test_postgres_has_health_and_server_metrics_but_no_logs_or_deploys(server):
+    error, payload = await call(server, "get_service_health", {"service": "postgres"})
+    assert not error
+    assert payload["services"][0]["status"] == "healthy"
+    error, metric = await call(
+        server, "query_metric", {"service": "postgres", "metric": "pg_lock_waits"}
+    )
+    assert not error
+    assert metric["unit"] == "sessions"
+    for name, args in [
+        ("search_logs", {"service": "postgres"}),
+        ("get_recent_deploys", {"service": "postgres"}),
+        ("rollback_deploy", {"service": "postgres", "reason": "the database looks broken"}),
+    ]:
+        error, message = await call(server, name, args)
+        assert error, name
+        assert "Input should be" in message
 
 
 async def test_metric_and_log_results_are_compact_json(server):
@@ -59,6 +79,8 @@ async def test_metric_and_log_results_are_compact_json(server):
     [
         ("query_metric", {"service": "orders", "metric": "cpu"}, "Input should be"),
         ("query_metric", {"service": "payments", "metric": "db_pool_active"}, "only available"),
+        ("query_metric", {"service": "orders", "metric": "pg_lock_waits"}, "only available"),
+        ("query_metric", {"service": "postgres", "metric": "error_rate"}, "only available"),
         ("search_logs", {"service": "billing"}, "Input should be"),
         ("search_logs", {"service": "orders", "since_minutes": 600}, "less than or equal"),
         ("rollback_deploy", {"service": "orders", "reason": "x"}, "at least 10"),

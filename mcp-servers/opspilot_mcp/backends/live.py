@@ -3,15 +3,22 @@
 - metrics: Prometheus HTTP API (range queries)
 - logs: container stdout via the Docker CLI (services log JSON lines to stdout only), or a
   Loki log backend, so the process that runs the agent's tools needs no Docker socket
-- health: each service's health endpoint
+- health: each service's health endpoint; for postgres, a protocol-level probe (the SSLRequest
+  that pg_isready-style checks send), which needs no credentials
 - deploys and rollbacks: the control plane's deploy API (never its chaos API)
+
+Postgres server metrics (connections, lock waits, transaction age) are not collected here yet:
+the stack runs no Postgres exporter, so those queries fail with a message that says so instead of
+reading as "no data".
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import re
+import struct
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -21,13 +28,20 @@ import httpx
 from opentelemetry import trace
 from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 
-from opspilot_mcp.catalog import CATALOG
+from opspilot_mcp.catalog import CATALOG, SERVICES
 from opspilot_mcp.logsearch import parse_line
 from opspilot_mcp.metrics import METRICS
 from opspilot_mcp.models import BackendError, DeployEvent, HealthReport, LogEntry, Series
 
 LOG_BACKENDS = frozenset({"docker", "loki"})
 _LABEL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# SSLRequest: length 8, code 80877103. A Postgres server answers "S" or "N" before any
+# authentication, and does not log a client that then hangs up.
+_PG_SSL_REQUEST = struct.pack("!ii", 8, 80877103)
+_NO_DB_METRICS = (
+    "Postgres server metrics are not collected in this stack (it runs no Postgres exporter). "
+    "Use get_service_health for postgres, and orders' db_pool_* metrics and logs."
+)
 
 
 def _parse_urls(raw: str) -> dict[str, str]:
@@ -45,6 +59,8 @@ class LiveSettings:
             "payments": "http://localhost:8103",
         }
     )
+    # host:port of the orders database, for the health probe.
+    postgres_address: str = "localhost:5440"
     container_prefix: str = "opspilot-"
     docker_bin: str = "docker"
     health_timeout_s: float = 3.0
@@ -65,6 +81,9 @@ class LiveSettings:
             raise ValueError(f"invalid Loki label name {self.loki_service_label!r}")
         if not 1 <= self.loki_limit <= 50_000:
             raise ValueError("loki_limit must be between 1 and 50000")
+        host, _, port = self.postgres_address.rpartition(":")
+        if not host or not port.isdigit():
+            raise ValueError(f"invalid Postgres address {self.postgres_address!r}; use host:port")
 
     @classmethod
     def from_env(cls) -> LiveSettings:
@@ -74,6 +93,7 @@ class LiveSettings:
             prometheus_url=os.getenv("OPSPILOT_PROMETHEUS_URL", defaults.prometheus_url),
             control_plane_url=os.getenv("OPSPILOT_CONTROL_PLANE_URL", defaults.control_plane_url),
             service_urls=_parse_urls(urls) if urls else defaults.service_urls,
+            postgres_address=os.getenv("OPSPILOT_POSTGRES_ADDRESS", defaults.postgres_address),
             container_prefix=os.getenv("OPSPILOT_CONTAINER_PREFIX", defaults.container_prefix),
             docker_bin=os.getenv("OPSPILOT_DOCKER_BIN", defaults.docker_bin),
             log_backend=os.getenv("OPSPILOT_LOG_BACKEND", defaults.log_backend).strip().lower(),
@@ -125,8 +145,57 @@ class LiveBackend:
     async def aclose(self) -> None:
         await self._client.aclose()
 
+    async def _postgres_health(self) -> HealthReport:
+        """Whether the database server answers: TCP connect plus an SSLRequest, no login."""
+        info = CATALOG["postgres"]
+        host, _, port = self.settings.postgres_address.rpartition(":")
+        timeout = self.settings.health_timeout_s
+        started = time.perf_counter()
+        try:
+            async with asyncio.timeout(timeout):
+                reader, writer = await asyncio.open_connection(host, int(port))
+                try:
+                    writer.write(_PG_SSL_REQUEST)
+                    await writer.drain()
+                    reply = await reader.read(1)
+                finally:
+                    writer.close()
+                    with contextlib.suppress(OSError):
+                        await writer.wait_closed()
+        except TimeoutError:
+            return HealthReport(
+                service="postgres",
+                status="unreachable",
+                detail=f"health check timed out after {timeout:.0f}s",
+                depends_on=list(info.depends_on),
+            )
+        except OSError as exc:
+            return HealthReport(
+                service="postgres",
+                status="unreachable",
+                detail=f"connection failed: {type(exc).__name__}",
+                depends_on=list(info.depends_on),
+            )
+        latency_ms = round((time.perf_counter() - started) * 1000, 1)
+        if reply not in (b"S", b"N"):
+            return HealthReport(
+                service="postgres",
+                status="unhealthy",
+                latency_ms=latency_ms,
+                detail="the server did not answer the Postgres protocol probe",
+                depends_on=list(info.depends_on),
+            )
+        return HealthReport(
+            service="postgres",
+            status="healthy",
+            latency_ms=latency_ms,
+            depends_on=list(info.depends_on),
+        )
+
     async def health(self, service: str) -> HealthReport:
         info = CATALOG[service]
+        if info.health_path is None:
+            return await self._postgres_health()
         url = self.settings.service_urls[service] + info.health_path
         started = time.perf_counter()
         try:
@@ -164,6 +233,8 @@ class LiveBackend:
         )
 
     async def metric_series(self, service: str, metric: str, window_minutes: int) -> list[Series]:
+        if service not in SERVICES or METRICS[metric].promql is None:
+            raise BackendError(_NO_DB_METRICS)
         end = datetime.now(UTC)
         start = end - timedelta(minutes=window_minutes)
         step = max(15, window_minutes * 60 // 30)
@@ -200,8 +271,8 @@ class LiveBackend:
         return result
 
     async def log_entries(self, service: str, since_minutes: int) -> list[LogEntry]:
-        if service not in CATALOG:
-            raise BackendError(f"unknown service {service!r}")
+        if service not in SERVICES:
+            raise BackendError(f"no logs for {service!r}")
         if self.settings.log_backend == "loki":
             return await self._loki_log_entries(service, since_minutes)
         return await self._docker_log_entries(service, since_minutes)

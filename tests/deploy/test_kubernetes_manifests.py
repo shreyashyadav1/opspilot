@@ -17,14 +17,15 @@ import yaml
 
 from opspilot_agent.mcp_client import _PASSTHROUGH_NAMES, _PASSTHROUGH_PREFIXES
 from opspilot_mcp.backends.live import LiveSettings
-from opspilot_mcp.catalog import CATALOG
+from opspilot_mcp.catalog import SERVICES as APP_SERVICES
 
 ROOT = Path(__file__).resolve().parents[2]
 K8S = ROOT / "deploy" / "kubernetes"
 KUSTOMIZATION = yaml.safe_load((K8S / "kustomization.yaml").read_text())
 
 # Services whose fault state lives in the process: chaos can make their health endpoint fail.
-FAULT_TARGETS = set(CATALOG)
+# The HTTP services: they log, and the chaos API injects faults into them. postgres has neither.
+FAULT_TARGETS = set(APP_SERVICES)
 
 
 def _documents() -> list[dict[str, Any]]:
@@ -80,14 +81,23 @@ def test_the_agent_env_reaches_the_mcp_server_and_parses() -> None:
     env = _env(WORKLOADS["agent-api"])
     mcp_env = {k: v for k, v in env.items() if k.startswith(_PASSTHROUGH_PREFIXES)}
     # The MCP server is a subprocess of the API; only forwarded names reach it.
-    assert {"OPSPILOT_LOG_BACKEND", "OPSPILOT_LOKI_URL", "OPSPILOT_SERVICE_URLS"} <= set(mcp_env)
+    assert {
+        "OPSPILOT_LOG_BACKEND",
+        "OPSPILOT_LOKI_URL",
+        "OPSPILOT_SERVICE_URLS",
+        "OPSPILOT_POSTGRES_ADDRESS",
+    } <= set(mcp_env)
     with pytest.MonkeyPatch.context() as mp:
         for key, value in mcp_env.items():
             mp.setenv(key, value)
         settings = LiveSettings.from_env()
-    assert set(settings.service_urls) == set(CATALOG)
+    # Every HTTP service has a URL; the database is probed at its own address.
+    assert set(settings.service_urls) == set(APP_SERVICES)
     for url in [*settings.service_urls.values(), settings.prometheus_url]:
         assert urlparse(url).hostname in SERVICES, url
+    host, _, port = settings.postgres_address.rpartition(":")
+    assert host in SERVICES
+    assert int(port) in {p["port"] for p in SERVICES[host]["spec"]["ports"]}
 
 
 def test_alloy_labels_streams_with_the_label_the_mcp_server_queries() -> None:
@@ -101,7 +111,7 @@ def test_alloy_labels_streams_with_the_label_the_mcp_server_queries() -> None:
         for name, w in WORKLOADS.items()
         if _pod(w)["metadata"]["labels"].get("opspilot.dev/logs") == "true"
     }
-    assert shipped == set(CATALOG)
+    assert shipped == set(APP_SERVICES)
     for name in shipped:
         assert _pod(WORKLOADS[name])["metadata"]["labels"]["app.kubernetes.io/name"] == name
 
@@ -111,7 +121,7 @@ def test_prometheus_scrapes_the_same_jobs_as_the_compose_stack() -> None:
     cluster = yaml.safe_load((K8S / "config" / "prometheus.yml").read_text())
     assert cluster == compose
     for job in cluster["scrape_configs"]:
-        assert job["job_name"] in CATALOG
+        assert job["job_name"] in APP_SERVICES
         for target in job["static_configs"][0]["targets"]:
             assert target.split(":")[0] in SERVICES
 

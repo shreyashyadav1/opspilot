@@ -38,6 +38,11 @@ async def test_all_services_report_health(backend):
     assert all(r.version for r in reports if r.status == "healthy")
 
 
+async def test_postgres_answers_the_protocol_probe(backend):
+    # The compose stack publishes Postgres on localhost:5440, the probe's default address.
+    assert (await backend.health("postgres")).status == "healthy"
+
+
 async def test_prometheus_has_request_metrics(backend):
     series = await backend.metric_series("storefront", "request_rate", 5)
     summary = summarize_metric("storefront", "request_rate", 5, series)

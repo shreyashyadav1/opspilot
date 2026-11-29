@@ -172,6 +172,7 @@ services:
       OPSPILOT_PROMETHEUS_URL: http://prometheus:9090
       OPSPILOT_CONTROL_PLANE_URL: http://control-plane:8080
       OPSPILOT_SERVICE_URLS: storefront=http://storefront:8080,orders=http://orders:8080,payments=http://payments:8080
+      OPSPILOT_POSTGRES_ADDRESS: postgres:5432
     volumes:
       - agent-api-data:/data
       - ../evals/results:/app/evals/results:ro

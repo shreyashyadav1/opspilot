@@ -18,7 +18,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from opspilot_mcp.catalog import CATALOG, SERVICES, ServiceName
+from opspilot_mcp.catalog import CATALOG, SERVICES, ComponentName, ServiceName
 from opspilot_mcp.models import BackendError, DeployEvent, HealthReport, LogEntry, Series
 
 FaultType = Literal[
@@ -28,13 +28,23 @@ FaultType = Literal[
     "bad_config_deploy",
     "dependency_outage",
     "memory_leak",
+    "postgres_outage",
+    "db_lock_contention",
 ]
+# Faults inside the database. The other fault types target a service.
+DATABASE_FAULTS = frozenset({"postgres_outage", "db_lock_contention"})
 
 
 class FaultSpec(BaseModel):
     type: FaultType
-    target: ServiceName
+    target: ComponentName
     params: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _target_fits_the_fault(self) -> FaultSpec:
+        if (self.type in DATABASE_FAULTS) != (self.target == "postgres"):
+            raise ValueError(f"{self.type} cannot target {self.target}")
+        return self
 
 
 class Distractor(BaseModel):
@@ -75,6 +85,8 @@ BASE_LATENCY = {
     "payments": (12.0, 22.0, 30.0),
 }
 BASE_ERROR = {"storefront": 0.002, "orders": 0.001, "payments": 0.0}
+# Connections to the orders database at rest: the busy part of orders' pool (minimum idle 2).
+BASE_DB_CONNECTIONS = 3.0
 # MB: resident memory of the Python services, JVM heap in use for orders.
 BASE_MEMORY = {"storefront": 74.0, "orders": 118.0, "payments": 66.0}
 CHECKOUT_SHARE = 0.55  # of storefront traffic; goes storefront -> orders -> payments
@@ -209,6 +221,17 @@ _JAVA_LEAK = (
     "\tat dev.opspilot.orders.export.OrderExportJob.readBatch(OrderExportJob.java:81)\n"
     "\tat dev.opspilot.orders.export.OrderExportJob.run(OrderExportJob.java:65)"
 )
+# Leak detection (threshold 10 s) also fires for request threads whose statement waits on a
+# lock: they hold their connection for as long as the lock is held.
+_JAVA_BLOCKED = (
+    "java.lang.Exception: Apparent connection leak detected\n"
+    "\tat com.zaxxer.hikari.HikariDataSource.getConnection(HikariDataSource.java:127)\n"
+    "\tat org.springframework.jdbc.datasource.DataSourceUtils.fetchConnection"
+    "(DataSourceUtils.java:160)\n"
+    "\tat org.springframework.jdbc.core.JdbcTemplate.update(JdbcTemplate.java:1010)\n"
+    "\tat dev.opspilot.orders.domain.OrderRepository.insert(OrderRepository.java:25)\n"
+    "\tat dev.opspilot.orders.domain.OrderService.create(OrderService.java:25)"
+)
 
 
 @dataclass
@@ -221,9 +244,21 @@ class ServiceState:
     upstream_p95: float = 0.0
     pool: tuple[float, float] | None = None
     memory_mb: float = 0.0
+    # orders' health check includes a database check, which needs a connection from the pool.
+    db_check_failing: bool = False
 
     def slower(self, delay_ms: float) -> None:
         self.latency = tuple(v + delay_ms for v in self.latency)  # type: ignore[assignment]
+
+
+@dataclass
+class DatabaseState:
+    """The orders database as its server metrics show it."""
+
+    up: bool = True
+    connections: float = BASE_DB_CONNECTIONS
+    lock_waits: float = 0.0
+    longest_transaction_s: float = 0.4
 
 
 @dataclass
@@ -256,6 +291,9 @@ class SimulatedBackend:
         return self.fault is not None and not self.resolved and t >= self.onset
 
     def _state(self, t: datetime) -> dict[str, ServiceState]:
+        return self._world(t)[0]
+
+    def _world(self, t: datetime) -> tuple[dict[str, ServiceState], DatabaseState]:
         states = {
             s: ServiceState(
                 up=True,
@@ -268,10 +306,11 @@ class SimulatedBackend:
             )
             for s in SERVICES
         }
+        db = DatabaseState()
         if self._fault_active(t):
             assert self.fault is not None
-            self._apply_fault(states, self.fault, (t - self.onset).total_seconds())
-        return states
+            self._apply_fault(states, db, self.fault, (t - self.onset).total_seconds())
+        return states, db
 
     @staticmethod
     def _leaked_mb(fault: FaultSpec, elapsed_s: float) -> tuple[float, bool]:
@@ -282,7 +321,9 @@ class SimulatedBackend:
         return min(grown, limit), grown >= limit
 
     @staticmethod
-    def _apply_fault(states: dict[str, ServiceState], fault: FaultSpec, elapsed_s: float) -> None:
+    def _apply_fault(
+        states: dict[str, ServiceState], db: DatabaseState, fault: FaultSpec, elapsed_s: float
+    ) -> None:
         sf, orders, pay = states["storefront"], states["orders"], states["payments"]
         target = fault.target
         match fault.type:
@@ -311,8 +352,31 @@ class SimulatedBackend:
                     pay.rate *= 1 - rate
             case "db_pool_exhaustion":
                 orders.error, orders.latency, orders.pool = 0.97, (1510.0, 1560.0, 1600.0), (5, 4)
+                orders.db_check_failing = True
                 sf.error, sf.latency = ORDERS_SHARE * 0.97, (1505.0, 1570.0, 1610.0)
                 sf.upstream_error, sf.upstream_p95 = 0.97, 1560.0
+                pay.rate = 0.05
+                # The leaked connections stay open but idle: the database itself is fine.
+                db.connections = 5.0
+            case "db_lock_contention":
+                # A session took an ACCESS EXCLUSIVE lock on the orders table and sits idle in
+                # its transaction. Every statement on the table waits behind it, holding its
+                # pool connection, so orders' pool fills up as if it leaked.
+                db.lock_waits, db.connections = 5.0, BASE_DB_CONNECTIONS + 3
+                db.longest_transaction_s = elapsed_s + 12
+                orders.error, orders.latency, orders.pool = 0.95, (1515.0, 1580.0, 1640.0), (5, 4)
+                orders.db_check_failing = True
+                sf.error, sf.latency = ORDERS_SHARE * 0.95, (1510.0, 1600.0, 1680.0)
+                sf.upstream_error, sf.upstream_p95 = 0.95, 1580.0
+                pay.rate = 0.05
+            case "postgres_outage":
+                # The database stops answering: no connection can be opened, so every pool
+                # request waits out the 1.5 s connection timeout with an empty pool.
+                db.up = False
+                orders.error, orders.latency, orders.pool = 0.98, (1505.0, 1545.0, 1590.0), (0, 3)
+                orders.db_check_failing = True
+                sf.error, sf.latency = ORDERS_SHARE * 0.98, (1500.0, 1560.0, 1600.0)
+                sf.upstream_error, sf.upstream_p95 = 0.98, 1545.0
                 pay.rate = 0.05
             case "bad_config_deploy":
                 if target == "storefront":
@@ -380,12 +444,32 @@ class SimulatedBackend:
                 return state.memory_mb * self._noise(service, metric, i) ** 0.1
         raise BackendError(f"unknown metric {metric}")
 
+    def _db_value(self, db: DatabaseState, metric: str, i: int) -> float | None:
+        if metric == "up":
+            return 1.0 if db.up else 0.0
+        if not db.up:
+            return None
+        noise = self._noise("postgres", metric, i)
+        match metric:
+            case "pg_connections":
+                return round(db.connections)
+            case "pg_lock_waits":
+                return db.lock_waits
+            case "pg_longest_transaction_s":
+                return db.longest_transaction_s * noise
+        raise BackendError(f"{metric} is not available for postgres")
+
     async def metric_series(self, service: str, metric: str, window_minutes: int) -> list[Series]:
         start = self.now - timedelta(minutes=window_minutes)
         points: list[tuple[datetime, float | None]] = []
         t, i = start, 0
         while t <= self.now:
-            points.append((t, self._value(self._state(t)[service], service, metric, i)))
+            states, db = self._world(t)
+            if service == "postgres":
+                value = self._db_value(db, metric, i)
+            else:
+                value = self._value(states[service], service, metric, i)
+            points.append((t, value))
             t, i = t + STEP, i + 1
         if metric.startswith("upstream_"):
             if service not in UPSTREAM:
@@ -396,8 +480,25 @@ class SimulatedBackend:
     # -- health ------------------------------------------------------------------------------
 
     async def health(self, service: str) -> HealthReport:
-        state = self._state(self.now)[service]
+        states, db = self._world(self.now)
         depends_on = list(CATALOG[service].depends_on)
+        if service == "postgres":
+            # Mirrors the live backend's protocol probe: it shows whether the server answers,
+            # not which version it runs.
+            if not db.up:
+                return HealthReport(
+                    service=service,
+                    status="unreachable",
+                    detail="connection failed: ConnectionRefusedError",
+                    depends_on=depends_on,
+                )
+            return HealthReport(
+                service=service,
+                status="healthy",
+                latency_ms=round(1.2 * self._noise("health", service), 1),
+                depends_on=depends_on,
+            )
+        state = states[service]
         version = self._current(service).version
         if not state.up:
             return HealthReport(
@@ -408,7 +509,7 @@ class SimulatedBackend:
                 detail="service_unavailable",
                 depends_on=depends_on,
             )
-        if service == "orders" and state.pool == (5, 4):
+        if state.db_check_failing:
             return HealthReport(
                 service=service,
                 status="unhealthy",
@@ -595,6 +696,37 @@ class SimulatedBackend:
 
     def _periodic_lines(self, t: datetime) -> list[_Line]:
         assert self.fault is not None
+        since_onset = t - self.onset
+        if self.fault.type == "postgres_outage":
+            if since_onset >= STEP:
+                return []
+            # The pool notices that its idle connections died with the server.
+            return [
+                _Line(
+                    "orders",
+                    "WARN",
+                    "com.zaxxer.hikari.pool.PoolBase",
+                    f"orders-db - Failed to validate connection org.postgresql.jdbc.PgConnection@"
+                    f"{0x3E5A1C07 + n:x} (This connection has been closed.). Possibly consider "
+                    "using a shorter maxLifetime value.",
+                )
+                for n in range(2)
+            ]
+        if self.fault.type == "db_lock_contention":
+            if not STEP <= since_onset < 2 * STEP:
+                return []
+            # Request threads blocked behind the lock pass the 10 s leak-detection threshold.
+            return [
+                _Line(
+                    "orders",
+                    "WARN",
+                    "com.zaxxer.hikari.pool.ProxyLeakTask",
+                    f"Connection leak detection triggered for org.postgresql.jdbc.PgConnection@"
+                    f"{0x2C81D4E9 + n:x} on thread http-nio-8080-exec-{n + 3}, stack trace follows",
+                    {"stack_trace": _JAVA_BLOCKED},
+                )
+                for n in range(5)
+            ]
         if self.fault.type != "db_pool_exhaustion":
             return []
         lines = [
@@ -606,7 +738,6 @@ class SimulatedBackend:
                 "request timed out after 1501ms (total=5, active=5, idle=0, waiting=6)",
             )
         ]
-        since_onset = t - self.onset
         if since_onset < STEP:
             lines.append(
                 _Line(
@@ -803,6 +934,34 @@ class SimulatedBackend:
                         {"error_type": "MemoryError", "stack_trace": _PY_MEMORYERROR},
                     ),
                     _Line("storefront", "WARN", "http.access", f"{path} 500 {ms // 10 + 1}ms"),
+                ]
+            case "db_lock_contention", _:
+                waited = rng.randint(1501, 1515)
+                return [
+                    _Line(
+                        "orders",
+                        "ERROR",
+                        "http.server",
+                        f"Database access failed on POST /orders: orders-db - Connection is not "
+                        f"available, request timed out after {waited}ms (total=5, active=5, "
+                        f"idle=0, waiting={rng.randint(3, 9)})",
+                        {"error_type": "SQLTransientConnectionException"},
+                    ),
+                    _Line("orders", "WARN", "http.access", f"POST /orders 503 {waited + 4}ms"),
+                    *storefront_gets(503),
+                ]
+            case "postgres_outage", _:
+                waited = rng.randint(1500, 1509)
+                return [
+                    _Line(
+                        "orders",
+                        "ERROR",
+                        "http.server",
+                        "Database access failed on POST /orders: Connection refused",
+                        {"error_type": "ConnectException"},
+                    ),
+                    _Line("orders", "WARN", "http.access", f"POST /orders 503 {waited + 3}ms"),
+                    *storefront_gets(503),
                 ]
             case "dependency_outage", "payments":
                 return orders_payment_failed("", 503)
