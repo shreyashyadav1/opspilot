@@ -5,6 +5,10 @@ and shapes, health payloads and deploy history) so that the agent, the tools and
 harness can run without Docker. It exists for tests and CI; its numbers are never reported as
 benchmark results.
 
+The two database faults (DATABASE_FAULTS) and the Postgres server metrics have no live
+counterpart yet: the chaos API cannot inject them and the live stack runs no Postgres exporter.
+Their signatures follow what orders (Spring, HikariCP) and Postgres report for such failures.
+
 Time does not advance: everything is generated relative to a fixed `now`, so repeated queries
 return identical data.
 """
