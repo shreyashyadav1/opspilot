@@ -10,6 +10,11 @@ from opspilot_mcp.models import DeployEvent, HealthReport, LogEntry, Series
 class TelemetryBackend(Protocol):
     async def health(self, service: str) -> HealthReport: ...
 
+    def metrics_for(self, component: str) -> tuple[str, ...]:
+        """The named metrics this backend can serve for a component, possibly none. The MCP
+        server offers query_metric only these, so the model is never shown one that would fail."""
+        ...
+
     async def metric_series(self, service: str, metric: str, window_minutes: int) -> list[Series]:
         """Series for a named metric (see opspilot_mcp.metrics.METRICS) over the window."""
         ...

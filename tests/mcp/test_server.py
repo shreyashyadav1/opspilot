@@ -5,6 +5,7 @@ import json
 import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 
+from opspilot_mcp.backends.live import LiveBackend, LiveSettings
 from opspilot_mcp.server import WRITE_TOOLS, build_server
 
 
@@ -42,6 +43,30 @@ async def test_health_of_all_services(server):
     assert not error
     services = [s["service"] for s in payload["services"]]
     assert services == ["storefront", "orders", "payments", "postgres"]
+
+
+async def query_metric_tool(backend):
+    async with create_connected_server_and_client_session(build_server(backend)) as session:
+        tools = (await session.list_tools()).tools
+    return next(t for t in tools if t.name == "query_metric")
+
+
+async def test_query_metric_offers_only_what_the_backend_serves(simulate):
+    simulated = await query_metric_tool(simulate())
+    props = simulated.inputSchema["properties"]
+    assert "postgres" in props["service"]["enum"]
+    assert {"pg_lock_waits", "pg_longest_transaction_s"} <= set(props["metric"]["enum"])
+    assert "- postgres: pg_connections" in simulated.description
+
+    # The live stack runs no Postgres exporter: postgres is not offered, nor any pg_* metric.
+    backend = LiveBackend(LiveSettings())
+    live = await query_metric_tool(backend)
+    await backend.aclose()
+    props = live.inputSchema["properties"]
+    assert props["service"]["enum"] == ["storefront", "orders", "payments"]
+    assert not [m for m in props["metric"]["enum"] if m.startswith("pg_")]
+    assert "No metrics are collected for postgres here" in live.description
+    assert "pg_lock_waits" not in live.description
 
 
 async def test_one_broken_health_check_does_not_hide_the_others(simulate):

@@ -148,6 +148,16 @@ METRICS: dict[str, MetricDefinition] = {
     ),
 }
 
+
+def defined_for(component: str) -> tuple[str, ...]:
+    """The metrics that exist for a component; a backend may serve fewer (see metrics_for)."""
+    return tuple(
+        name
+        for name in METRIC_NAMES
+        if METRICS[name].only_for is None or component in METRICS[name].only_for
+    )
+
+
 MAX_POINTS = 10
 
 

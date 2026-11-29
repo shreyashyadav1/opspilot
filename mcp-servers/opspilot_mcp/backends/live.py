@@ -30,7 +30,7 @@ from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 
 from opspilot_mcp.catalog import CATALOG, SERVICES
 from opspilot_mcp.logsearch import parse_line
-from opspilot_mcp.metrics import METRICS
+from opspilot_mcp.metrics import METRICS, defined_for
 from opspilot_mcp.models import BackendError, DeployEvent, HealthReport, LogEntry, Series
 
 LOG_BACKENDS = frozenset({"docker", "loki"})
@@ -43,6 +43,14 @@ _NO_DB_METRICS = (
     "Postgres server metrics are not collected in this stack (it runs no Postgres exporter). "
     "Use get_service_health for postgres, and orders' db_pool_* metrics and logs."
 )
+
+
+def served_metrics(component: str) -> tuple[str, ...]:
+    """What the live stack can answer: the services' metrics with PromQL. Nothing for postgres:
+    the stack runs no Postgres exporter, so it has no server metrics, not even `up`."""
+    if component not in SERVICES:
+        return ()
+    return tuple(name for name in defined_for(component) if METRICS[name].promql)
 
 
 def _parse_urls(raw: str) -> dict[str, str]:
@@ -272,9 +280,12 @@ class LiveBackend:
             depends_on=list(info.depends_on),
         )
 
+    def metrics_for(self, component: str) -> tuple[str, ...]:
+        return served_metrics(component)
+
     async def metric_series(self, service: str, metric: str, window_minutes: int) -> list[Series]:
-        if service not in SERVICES or METRICS[metric].promql is None:
-            raise BackendError(_NO_DB_METRICS)
+        if metric not in served_metrics(service):
+            raise BackendError(_NO_DB_METRICS if service == "postgres" else f"no {metric} here")
         end = datetime.now(UTC)
         start = end - timedelta(minutes=window_minutes)
         step = max(15, window_minutes * 60 // 30)

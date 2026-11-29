@@ -23,6 +23,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, model_validator
 
 from opspilot_mcp.catalog import CATALOG, SERVICES, ComponentName, ServiceName
+from opspilot_mcp.metrics import defined_for
 from opspilot_mcp.models import BackendError, DeployEvent, HealthReport, LogEntry, Series
 
 FaultType = Literal[
@@ -288,6 +289,9 @@ class SimulatedBackend:
 
     async def aclose(self) -> None:
         return None
+
+    def metrics_for(self, component: str) -> tuple[str, ...]:
+        return defined_for(component)
 
     # -- model -------------------------------------------------------------------------------
 
