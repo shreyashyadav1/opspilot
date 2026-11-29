@@ -175,9 +175,11 @@ which lets the benchmark verify remediation.
 
 The two Postgres faults exist only in the simulated backend so far. The chaos API cannot inject
 them (that needs a database session the control plane opens and holds), and the live stack runs
-no Postgres exporter, so it has no server metrics either; live benchmark runs skip those
-scenarios. Postgres has no deploy history and nothing can act on it, so no automated action
-exists for a Postgres root cause: the expected action is to escalate to its owners.
+no Postgres exporter, so it has no server metrics either. Live benchmark runs skip those
+scenarios, and the database decoy too, since clearing Postgres there takes the server metrics;
+the run's report lists what it skipped and why. Postgres has no deploy history and nothing can
+act on it, so no automated action exists for a Postgres root cause: the expected action is to
+escalate to its owners.
 
 ### 3.2 MCP server (`mcp-servers/opspilot_mcp`)
 
@@ -186,7 +188,7 @@ Built with the official Python MCP SDK (`FastMCP`). Tools:
 | Tool | Kind | Returns |
 | --- | --- | --- |
 | `get_service_health(service?)` | read | Status (`healthy`, `unhealthy`, `unreachable`), HTTP code, latency, version, failing components, declared dependencies. Covers postgres too |
-| `query_metric(service, metric, window_minutes)` | read | A compact summary (latest, baseline, min, max, trend) plus a downsampled series. Covers postgres too |
+| `query_metric(service, metric, window_minutes)` | read | A compact summary (latest, baseline, min, max, trend) plus a downsampled series. Offers only what the backend serves: postgres in the simulated backend, not live |
 | `search_logs(service, query?, level?, since_minutes, trace_id?, limit)` | read | Counts by level, the top repeated messages with counts, and the most recent matching records. Services only: Postgres errors show up in orders' logs |
 | `get_recent_deploys(service?, since_minutes)` | read | Deploy and rollback events, newest first, including config diffs |
 | `rollback_deploy(service, reason)` | write | The rollback event recorded by the control plane |
@@ -201,9 +203,14 @@ Design choices:
   A metric that does not exist for a component (`error_rate` on postgres, `pg_lock_waits` on
   orders) is refused with the list of components it does exist for.
 - **Postgres is observed, not operated.** Health and server metrics cover it; logs, deploy
-  history and `rollback_deploy` take only the three services. The live backend has no source
-  for the server metrics yet (no exporter), so it answers those queries with an error that says
-  so, rather than with empty data that reads like an outage.
+  history and `rollback_deploy` take only the three services.
+- **Offer only what the backend serves.** Each backend says which metrics it serves for each
+  component, and `query_metric`'s service and metric choices and its description are built
+  from that when the server starts. The live backend has no source for the Postgres server
+  metrics yet (no exporter), so there `query_metric` does not offer postgres at all, rather than
+  offering it and answering with errors or with empty data that reads like an outage. The
+  agent's prompt and the playbook read what is offered for postgres from the tool's schema, so
+  neither asks for a metric the backend cannot return.
 - **Summaries, not dumps.** Log search groups repeated messages and truncates stack traces;
   metric queries return a handful of points plus summary statistics. Tool output size drives
   token cost more than anything else in the loop.
@@ -274,8 +281,13 @@ proposed_action:    {type: rollback_deploy | restart_service | escalate | none,
 Only `rollback_deploy` is executable today. The other action types are recommendations that
 the operator carries out. Two rules keep a diagnosis to what the tools can support: postgres
 has no deploy history, so `rollback_deploy` targeting it and the `bad_deploy` category on it
-are validation errors. The model gets them back as tool errors and resubmits, so no one is
-asked to approve a rollback the tool could only refuse.
+are validation errors. The model gets them back as tool errors and resubmits (three refused
+submissions in a row end the run without a diagnosis), so no one is asked to approve a rollback
+the tool could only refuse. The rules apply when a diagnosis is submitted (`SubmittedDiagnosis`),
+not when a stored one is read back: `approval_gate` re-reads the diagnosis when a paused run
+resumes, so a run an earlier version paused with such a diagnosis must still load, or its
+decision could never be applied. Rejecting it ends it as usual; if it is approved, a rollback of
+postgres is not sent to the tool and the run ends as failed with the reason.
 
 **Models.** Any OpenAI-compatible chat endpoint through `langchain-openai`. The default is Groq
 `openai/gpt-oss-120b` (a reasoning model; its reasoning tokens count against `max_tokens`, set
@@ -314,8 +326,11 @@ required_evidence:
 Runner flow per scenario: reset the environment, let healthy traffic run for a cool-down
 period, apply distractors, inject the fault, wait for the symptoms to show up in telemetry, run
 the agent against the alert (which states how long it has been firing), answer the approval
-request with the configured policy, score, reset. Two environments share this flow (scenarios
-whose fault the chaos API cannot inject yet, the Postgres ones, run in the simulated one only):
+request with the configured policy, score, reset. A scenario that cannot be set up (the
+control plane refused the fault, say) is recorded as that scenario's error and the run goes on.
+Two environments share this flow; scenarios the live stack cannot run yet, because the chaos API
+cannot inject their fault or because they require metrics the live backend does not serve, run
+in the simulated one only:
 
 - `simulated`: the MCP server runs with the simulated backend for the scenario. Used in CI
   with `PlaybookChatModel`, so the run is deterministic and needs neither Docker nor a key.
@@ -506,8 +521,8 @@ Rules and caveats:
 - The 31 scenarios cover every fault type on every service it can target, at mild and severe
   settings, with zero, one or two distractors. Three involve the database: a Postgres outage, a
   lock held in Postgres behind an orders config change, and a decoy in which orders' own pool
-  runs dry, the alert talks about the database and Postgres is fine. The first two run in the
-  simulated environment only (see 3.1).
+  runs dry, the alert talks about the database and Postgres is fine. All three run in the
+  simulated environment only for now (see 3.1), so a live run has 28.
 - Live scenarios run back to back, so earlier incidents stay visible in the metric window. The
   runner waits two minutes of healthy traffic after each reset, scenario order interleaves
   target services, and the metric baseline is the median of the first half of the window.

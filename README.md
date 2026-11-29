@@ -55,9 +55,9 @@ flowchart LR
 | Component | Path | Highlights |
 | --- | --- | --- |
 | Demo system | [`demo-system/`](demo-system) | storefront and payments (FastAPI), orders (Spring Boot 3.5, Java 21, HikariCP, Postgres), JSON logs with trace ids, Prometheus metrics with identical names across languages, six injectable fault types |
-| MCP server | [`mcp-servers/`](mcp-servers/opspilot_mcp) | Official Python `mcp` SDK. `get_service_health`, `query_metric`, `search_logs`, `get_recent_deploys` (read-only) and `rollback_deploy` (destructive). Health and metrics cover Postgres too. Live and simulated backends |
+| MCP server | [`mcp-servers/`](mcp-servers/opspilot_mcp) | Official Python `mcp` SDK. `get_service_health`, `query_metric`, `search_logs`, `get_recent_deploys` (read-only) and `rollback_deploy` (destructive). Health covers Postgres too; its server metrics exist only in the simulated backend, and `query_metric` offers only what the backend serves. Live and simulated backends |
 | Agent | [`agent/`](agent/opspilot_agent) | LangGraph graph with a bounded investigation loop, a Pydantic-validated `Diagnosis`, and an `interrupt()`-based approval gate |
-| Benchmark | [`evals/`](evals) | 31 YAML scenarios (two with Postgres as the root cause, simulated only), runner, scorer, JSON and Markdown reports |
+| Benchmark | [`evals/`](evals) | 31 YAML scenarios (two with Postgres as the root cause and one database decoy, all three simulated only), runner, scorer, JSON and Markdown reports |
 | Agent API | [`api/`](api/opspilot_api) | FastAPI. Runs investigations in the background, streams them over Server-Sent Events, keeps pending approvals in a LangGraph SQLite checkpoint across restarts |
 | Dashboard | [`ui/`](ui) | Next.js App Router and TypeScript. Incident list, investigation timeline with the approval gate, approve and reject, demo fault injection, benchmark browser |
 
@@ -76,7 +76,7 @@ make eval-fake   # deterministic benchmark: simulated telemetry + playbook model
 
 [CI](.github/workflows/ci.yml) runs the same tests and benchmark for pushes to `main` and for pull
 requests, along with the dashboard's tests and the image builds. Its run on 2026-11-29 passed
-229 unit tests (5 integration tests skip without the stack), 80 agent API tests, 90 Vitest tests
+290 unit tests (5 integration tests skip without the stack), 80 agent API tests, 90 Vitest tests
 and 9 Playwright smoke tests (one desktop-only layout test skips in the phone project).
 
 Run the demo system and investigate a real injected fault:
@@ -264,12 +264,17 @@ and the expected root cause and action. For every scenario the runner:
 
 Postgres is the root cause in two scenarios, and a third is a decoy: the alert is about the
 database and orders' health check reports it DOWN, but orders' own export job drained the pool
-and Postgres is fine. The agent sees Postgres through a health probe and three server metrics
-(`pg_connections`, `pg_lock_waits`, `pg_longest_transaction_s`); its errors show up in orders'
-logs. Nothing can act on the database (it has no deploy history to roll back), so the expected
-action for a Postgres root cause is to escalate, which the dashboard shows as a recommendation
-with nothing to approve. The live stack can probe Postgres health, but it cannot inject the two
-Postgres faults and runs no exporter for the server metrics, so live runs skip those scenarios.
+and Postgres is fine. The agent sees Postgres through a health check that asks the server
+whether it accepts sessions (the way `pg_isready` does, without a password) and, in the
+simulated backend, three server metrics (`pg_connections`, `pg_lock_waits`,
+`pg_longest_transaction_s`); its errors show up in orders' logs. Nothing can act on the database
+(it has no deploy history to roll back), so the expected action for a Postgres root cause is to
+escalate, which the dashboard shows as a recommendation with nothing to approve.
+
+The live stack has the health check but not the rest: the control plane cannot inject the two
+Postgres faults, and no exporter collects the server metrics, so `query_metric` does not offer
+Postgres there at all. Live runs skip all three scenarios, the decoy included, since clearing
+Postgres takes those metrics; the run's report lists what it skipped and why.
 
 Metrics per run: root-cause accuracy (service and category must both match), action accuracy,
 tool-call precision (successful, non-repeated calls on services relevant to the incident),
@@ -283,14 +288,14 @@ Two environments share the same runner:
 - **Simulated** (`make eval-fake`, used in CI): the MCP server generates deterministic telemetry
   that mirrors each fault's signature, and the playbook model follows a fixed runbook. This
   checks the harness end to end without Docker or a key, and CI fails if the playbook misses a
-  single root cause (`--fail-under 1.0`). At b2a5925 (2026-11-29) it found the root cause in all
+  single root cause (`--fail-under 1.0`). At be036b7 (2026-11-29) it found the root cause in all
   31 scenarios, with 86% tool-call precision and 4.0 model turns on average, and all 6 approved
   rollbacks resolved their fault. Those numbers check the harness; they are not benchmark
   results.
 - **Live** (`make eval`): the Docker stack with real fault injection and a real model.
   `make eval-baseline` runs the playbook model against the live stack as a non-LLM baseline.
   Start the stack about ten minutes before a run so every metric window has a clean baseline.
-  The two Postgres scenarios are skipped there (see above), so a live run has 29.
+  The three database scenarios are skipped there (see above), so a live run has 28.
 
 ```bash
 make up
@@ -317,7 +322,10 @@ the model, date, commit and number of repetitions.
   tool is reachable only through the graph's approval node, which pauses with `interrupt()`
   until a human (or an explicit eval policy) answers.
 - A diagnosis cannot propose rolling back postgres, which has no deploys: the schema refuses it
-  and the model has to resubmit, so no one is asked to approve a rollback that could only fail.
+  when the model submits it, and the model has to resubmit, so no one is asked to approve a
+  rollback that could only fail. The rule applies to new submissions only: a run that an earlier
+  version paused at the approval gate can still be rejected, and if such a rollback is approved
+  it is not sent to the tool.
 - In the agent API, a rejection resumes the paused graph without any tools attached, and a
   decision is accepted once: concurrent or repeated decisions are refused.
 - The agent API can require API keys with roles (`OPSPILOT_API_KEYS`, see
