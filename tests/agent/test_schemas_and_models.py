@@ -51,15 +51,21 @@ def test_invalid_diagnoses_are_rejected(change):
 
 
 def test_the_database_can_be_the_root_cause_but_not_rolled_back():
+    from opspilot_agent.schemas import SubmittedDiagnosis
+
     action = {**VALID["proposed_action"], "target_service": "postgres"}
     body = {**VALID, "root_cause_service": "postgres", "proposed_action": action}
     # Escalating a database problem is a recommendation: nothing for the approval gate.
-    assert Diagnosis.model_validate(body).executable_tool is None
+    assert SubmittedDiagnosis.model_validate(body).executable_tool is None
     rollback = {**body, "proposed_action": {**action, "type": "rollback_deploy"}}
     with pytest.raises(ValidationError, match="postgres has no deploys to roll back"):
-        Diagnosis.model_validate(rollback)
+        SubmittedDiagnosis.model_validate(rollback)
     with pytest.raises(ValidationError, match="no deploy history"):
-        Diagnosis.model_validate({**body, "category": "bad_deploy"})
+        SubmittedDiagnosis.model_validate({**body, "category": "bad_deploy"})
+    # A stored diagnosis is read back without those rules, so a run an earlier version paused
+    # at the approval gate can still be decided.
+    for stored in (rollback, {**body, "category": "bad_deploy"}):
+        assert Diagnosis.model_validate(stored).problems()
 
 
 def test_the_diagnosis_names_exactly_what_the_tools_can_observe():

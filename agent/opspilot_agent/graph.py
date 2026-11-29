@@ -29,7 +29,7 @@ from opentelemetry import trace
 from pydantic import ValidationError
 
 from opspilot_agent.prompts import SUBMIT_TOOL, nudge, system_prompt
-from opspilot_agent.schemas import ApprovalDecision, Diagnosis
+from opspilot_agent.schemas import ApprovalDecision, Diagnosis, SubmittedDiagnosis
 
 MAX_ARGS_SUMMARY_CHARS = 300
 
@@ -234,7 +234,7 @@ def build_graph(
                 if call["id"] != submit["id"]
             ]
             try:
-                diagnosis = Diagnosis.model_validate(submit.get("args") or {})
+                diagnosis = SubmittedDiagnosis.model_validate(submit.get("args") or {})
             except ValidationError as exc:
                 reply = ToolMessage(
                     _validation_feedback(exc),
@@ -272,6 +272,8 @@ def build_graph(
 
     def approval_gate(state: AgentState) -> dict[str, Any]:
         with node_span("approval_gate"):
+            # Re-run when the graph resumes with a decision, so this must read any diagnosis
+            # an earlier version stored: a failure here would leave the decision unappliable.
             diagnosis = Diagnosis.model_validate(state["diagnosis"])
             request = {
                 "type": "approval_request",
@@ -299,6 +301,15 @@ def build_graph(
         assert tool_name is not None
         action = diagnosis.proposed_action
         args = {"service": action.target_service, "reason": action.rationale[:300]}
+        if problem := action.problem():
+            # Approved under an earlier version that let it through (a rollback of postgres).
+            # The tool could only refuse it, so it is not sent.
+            with node_span("execute_action"):
+                result = {"tool": tool_name, "args": args, "ok": False}
+                return {
+                    "action_result": {**result, "output": f"Not executed: {problem}"},
+                    "outcome": "failed",
+                }
         call = {"name": tool_name, "args": args, "id": "approved-action", "type": "tool_call"}
         with (
             node_span("execute_action"),

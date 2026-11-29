@@ -66,20 +66,24 @@ class ProposedAction(BaseModel):
     target_service: ServiceName = Field(description="Service the action applies to.")
     rationale: str = Field(min_length=10, max_length=400, description="Why this action helps.")
 
-    @model_validator(mode="after")
-    def _rollback_needs_a_deploy(self) -> ProposedAction:
-        # Caught here, before the approval gate: otherwise a person would be asked to approve a
-        # rollback that the tool can only refuse.
+    def problem(self) -> str | None:
+        """Why this action cannot work as proposed, or None."""
         if self.type is ActionType.ROLLBACK_DEPLOY and self.target_service not in DEPLOYABLE:
-            raise ValueError(
+            return (
                 f"{self.target_service} has no deploys to roll back; rollback_deploy applies to "
                 f"{', '.join(sorted(DEPLOYABLE))}. Propose escalate for a database problem."
             )
-        return self
+        return None
 
 
 class Diagnosis(BaseModel):
-    """Root-cause diagnosis of the incident. Submit exactly once, after investigating."""
+    """Root-cause diagnosis of the incident. Submit exactly once, after investigating.
+
+    This is also the shape every stored diagnosis is read back with (checkpoints, API records),
+    including ones written by earlier versions, so it carries no rule that a stored diagnosis
+    could fail. Rules about what the tools can support apply to new submissions only: see
+    SubmittedDiagnosis.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -97,17 +101,36 @@ class Diagnosis(BaseModel):
     def _accept_json_strings(cls, value: Any) -> Any:
         return _decode_json_string(value)
 
-    @model_validator(mode="after")
-    def _bad_deploy_needs_a_deploy(self) -> Diagnosis:
-        if self.category is FaultCategory.BAD_DEPLOY and self.root_cause_service not in DEPLOYABLE:
-            raise ValueError(
-                f"{self.root_cause_service} has no deploy history, so bad_deploy cannot apply to it"
-            )
-        return self
-
     @property
     def executable_tool(self) -> str | None:
         return EXECUTABLE_ACTIONS.get(self.proposed_action.type)
+
+    def problems(self) -> list[str]:
+        """Claims no tool could support: postgres has no deploy history."""
+        problems = []
+        if self.category is FaultCategory.BAD_DEPLOY and self.root_cause_service not in DEPLOYABLE:
+            problems.append(
+                f"{self.root_cause_service} has no deploy history, so bad_deploy cannot apply to it"
+            )
+        if action := self.proposed_action.problem():
+            problems.append(action)
+        return problems
+
+
+class SubmittedDiagnosis(Diagnosis):
+    """A diagnosis as the model submits it: the schema plus Diagnosis.problems() as errors.
+
+    Only the investigation's validate step uses it. The model gets the errors back and
+    resubmits, so no one is asked to approve a rollback that the tool could only refuse. A run
+    already paused at the approval gate re-reads its diagnosis as a plain Diagnosis when it is
+    resumed, so it can still be approved or rejected after these rules change.
+    """
+
+    @model_validator(mode="after")
+    def _supported_by_the_tools(self) -> SubmittedDiagnosis:
+        if problems := self.problems():
+            raise ValueError("; ".join(problems))
+        return self
 
 
 class ApprovalDecision(BaseModel):

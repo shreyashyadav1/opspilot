@@ -7,8 +7,10 @@ from typing import Any
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 
-from opspilot_agent.graph import AgentConfig
+from opspilot_agent.graph import AgentConfig, build_graph
 from opspilot_agent.llm.fake import ScriptedChatModel
 from opspilot_agent.mcp_client import ToolSet
 from opspilot_agent.prompts import SUBMIT_TOOL
@@ -169,6 +171,78 @@ async def test_rollback_of_the_database_is_refused_before_the_approval_gate(reco
     assert result.outcome == "advisory"
     assert result.approval_requests == []
     assert result.action_result is None
+    assert recorder.calls == []
+
+
+# Diagnoses an earlier version let through to the approval gate. They now fail submission.
+OLDER_DIAGNOSES = {
+    "rollback_of_postgres": diagnosis(
+        "rollback_deploy",
+        root_cause_service="postgres",
+        category="dependency_outage",
+        proposed_action={
+            "type": "rollback_deploy",
+            "target_service": "postgres",
+            "rationale": "Undo whatever changed in the database.",
+        },
+    ),
+    "bad_deploy_in_postgres": diagnosis("rollback_deploy", root_cause_service="postgres"),
+}
+
+
+async def paused_with(recorder: Recorder, stored: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+    """A run paused at the approval gate holding `stored`, as an earlier version left it."""
+    toolset = recorder.toolset()
+    graph = build_graph(
+        ScriptedChatModel(responses=[]),
+        toolset.read,
+        toolset.write,
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "paused"}}
+    await graph.aupdate_state(
+        config,
+        {"messages": [HumanMessage(ALERT)], "turns": 1, "diagnosis": stored},
+        as_node="validate",
+    )
+    await graph.ainvoke(None, config)
+    assert (await graph.aget_state(config)).interrupts
+    return graph, config
+
+
+@pytest.mark.parametrize("case", sorted(OLDER_DIAGNOSES))
+async def test_a_paused_run_from_an_earlier_version_can_be_rejected(recorder, case):
+    graph, config = await paused_with(recorder, OLDER_DIAGNOSES[case])
+    state = await graph.ainvoke(Command(resume={"approved": False}), config)
+    assert state["outcome"] == "rejected"
+    assert recorder.calls == []
+
+
+async def test_an_approved_rollback_of_postgres_from_an_earlier_version_is_not_sent(recorder):
+    graph, config = await paused_with(recorder, OLDER_DIAGNOSES["rollback_of_postgres"])
+    state = await graph.ainvoke(Command(resume={"approved": True}), config)
+    assert state["outcome"] == "failed"
+    assert state["action_result"]["ok"] is False
+    assert state["action_result"]["output"].startswith("Not executed: postgres has no deploys")
+    assert recorder.calls == []
+
+
+async def test_an_approved_valid_action_from_an_earlier_version_still_runs(recorder):
+    # The diagnosis breaks a rule (bad_deploy in postgres), but the approved action is a
+    # rollback of orders, which the tool can do: the person's approval is honoured.
+    graph, config = await paused_with(recorder, OLDER_DIAGNOSES["bad_deploy_in_postgres"])
+    state = await graph.ainvoke(Command(resume={"approved": True}), config)
+    assert state["outcome"] == "executed"
+    assert [name for name, _ in recorder.calls] == ["rollback_deploy"]
+
+
+async def test_a_model_that_keeps_proposing_a_postgres_rollback_ends_without_a_diagnosis(recorder):
+    rollback = OLDER_DIAGNOSES["rollback_of_postgres"]
+    model = ScriptedChatModel(responses=[submit(rollback, f"try-{n}") for n in range(3)])
+    result = await run(model, recorder)
+    # The first submission and two retries (max_validation_retries) are all refused.
+    assert result.outcome == "no_diagnosis"
+    assert result.approval_requests == []
     assert recorder.calls == []
 
 
