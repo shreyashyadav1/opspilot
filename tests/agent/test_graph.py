@@ -143,6 +143,35 @@ async def test_direct_write_tool_call_is_refused(recorder):
     assert "needs human approval" in refusal.content
 
 
+async def test_rollback_of_the_database_is_refused_before_the_approval_gate(recorder):
+    postgres = {
+        "root_cause_service": "postgres",
+        "category": "latency",
+        "evidence": [{"source": "metrics", "service": "postgres", "detail": "pg_lock_waits 5"}],
+    }
+    rollback = {
+        "type": "rollback_deploy",
+        "target_service": "postgres",
+        "rationale": "Undo whatever changed in the database.",
+    }
+    escalate = {**rollback, "type": "escalate", "rationale": "Page the database owners."}
+    model = ScriptedChatModel(
+        responses=[
+            submit(diagnosis(**postgres, proposed_action=rollback), "bad"),
+            submit(diagnosis(**postgres, proposed_action=escalate), "good"),
+        ]
+    )
+    result = await run(model, recorder)
+    feedback = next(m for m in model.calls[1]["messages"] if isinstance(m, ToolMessage))
+    assert feedback.status == "error"
+    assert "postgres has no deploys to roll back" in feedback.content
+    # Nobody is asked to approve an action that could only fail, and nothing is executed.
+    assert result.outcome == "advisory"
+    assert result.approval_requests == []
+    assert result.action_result is None
+    assert recorder.calls == []
+
+
 async def test_invalid_diagnosis_gets_feedback_and_a_retry(recorder):
     model = ScriptedChatModel(
         responses=[

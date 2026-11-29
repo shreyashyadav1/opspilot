@@ -6,9 +6,13 @@ import json
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+# Everything a diagnosis can name. postgres (the orders database) is observable through health
+# and server metrics, and its errors show up in orders' logs, but it has no deploy history: no
+# deploy can be blamed on it or rolled back.
 ServiceName = Literal["storefront", "orders", "payments", "postgres"]
+DEPLOYABLE: frozenset[str] = frozenset({"storefront", "orders", "payments"})
 
 
 class FaultCategory(StrEnum):
@@ -62,6 +66,17 @@ class ProposedAction(BaseModel):
     target_service: ServiceName = Field(description="Service the action applies to.")
     rationale: str = Field(min_length=10, max_length=400, description="Why this action helps.")
 
+    @model_validator(mode="after")
+    def _rollback_needs_a_deploy(self) -> ProposedAction:
+        # Caught here, before the approval gate: otherwise a person would be asked to approve a
+        # rollback that the tool can only refuse.
+        if self.type is ActionType.ROLLBACK_DEPLOY and self.target_service not in DEPLOYABLE:
+            raise ValueError(
+                f"{self.target_service} has no deploys to roll back; rollback_deploy applies to "
+                f"{', '.join(sorted(DEPLOYABLE))}. Propose escalate for a database problem."
+            )
+        return self
+
 
 class Diagnosis(BaseModel):
     """Root-cause diagnosis of the incident. Submit exactly once, after investigating."""
@@ -81,6 +96,14 @@ class Diagnosis(BaseModel):
     @classmethod
     def _accept_json_strings(cls, value: Any) -> Any:
         return _decode_json_string(value)
+
+    @model_validator(mode="after")
+    def _bad_deploy_needs_a_deploy(self) -> Diagnosis:
+        if self.category is FaultCategory.BAD_DEPLOY and self.root_cause_service not in DEPLOYABLE:
+            raise ValueError(
+                f"{self.root_cause_service} has no deploy history, so bad_deploy cannot apply to it"
+            )
+        return self
 
     @property
     def executable_tool(self) -> str | None:

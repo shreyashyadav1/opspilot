@@ -17,12 +17,15 @@ How to investigate:
 1. Start broad: get_service_health (no arguments) and get_recent_deploys.
 2. Compare metrics with their baseline using query_metric: error_rate, latency_p95, \
 upstream_error_rate, request_rate, memory_used_mb, and db_pool_active / db_pool_pending for \
-orders.
+orders. For postgres: up, pg_lock_waits, pg_longest_transaction_s and pg_connections.
 3. Read the errors of services that look wrong with search_logs (level WARN or ERROR). \
-Follow a trace_id across services when that helps.
+Follow a trace_id across services when that helps. postgres has no logs of its own here: its \
+errors show up in orders' logs.
 4. The alerting service is often only where symptoms show. The root cause is usually the most \
 downstream service whose own behaviour is abnormal; a service that fails only because a \
-dependency fails is not the root cause.
+dependency fails is not the root cause. When orders reports database errors, check postgres \
+itself before blaming either: orders' own pool can run dry while postgres is fine, and a \
+postgres problem can look like a pool problem in orders.
 5. A recent deploy is the cause only if its change explains the errors in both timing and \
 content. A deploy that changes nothing relevant is a coincidence.
 6. Be efficient: never repeat an identical call. You have at most {max_turns} turns.
@@ -34,12 +37,16 @@ Categories:
 memory.
 - bad_deploy: a recent deploy or config change to that service broke it.
 - dependency_outage: the service is down: failing health checks, no fresh metrics or logs.
+For postgres, latency covers queries stuck behind another session's lock, and \
+dependency_outage a server that does not answer. postgres has no deploys, so bad_deploy never \
+applies to it.
 
 Proposed actions:
-- rollback_deploy: revert the root-cause service's latest deploy (bad_deploy only). A human \
-must approve it; you cannot run it yourself.
+- rollback_deploy: revert the root-cause service's latest deploy (bad_deploy only; not for \
+postgres). A human must approve it; you cannot run it yourself.
 - restart_service: for resource exhaustion such as leaked connections or leaked memory.
-- escalate: page the owning team (latency, error_rate, dependency_outage).
+- escalate: page the owning team (latency, error_rate, dependency_outage, and any postgres \
+problem: you have no tool that can act on the database).
 - none: nothing to do.
 
 Cite concrete tool results (numbers, log lines, versions) as evidence."""

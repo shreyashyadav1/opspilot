@@ -50,6 +50,28 @@ def test_invalid_diagnoses_are_rejected(change):
         Diagnosis.model_validate({**VALID, **change})
 
 
+def test_the_database_can_be_the_root_cause_but_not_rolled_back():
+    action = {**VALID["proposed_action"], "target_service": "postgres"}
+    body = {**VALID, "root_cause_service": "postgres", "proposed_action": action}
+    # Escalating a database problem is a recommendation: nothing for the approval gate.
+    assert Diagnosis.model_validate(body).executable_tool is None
+    rollback = {**body, "proposed_action": {**action, "type": "rollback_deploy"}}
+    with pytest.raises(ValidationError, match="postgres has no deploys to roll back"):
+        Diagnosis.model_validate(rollback)
+    with pytest.raises(ValidationError, match="no deploy history"):
+        Diagnosis.model_validate({**body, "category": "bad_deploy"})
+
+
+def test_the_diagnosis_names_exactly_what_the_tools_can_observe():
+    from typing import get_args
+
+    from opspilot_agent.schemas import DEPLOYABLE, ServiceName
+    from opspilot_mcp.catalog import COMPONENTS, SERVICES
+
+    assert set(get_args(ServiceName)) == set(COMPONENTS)
+    assert set(SERVICES) == DEPLOYABLE
+
+
 def test_fake_model_needs_no_key():
     assert isinstance(build_model("fake:playbook"), PlaybookChatModel)
 
