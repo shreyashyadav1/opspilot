@@ -75,9 +75,9 @@ make eval-fake   # deterministic benchmark: simulated telemetry + playbook model
 ```
 
 [CI](.github/workflows/ci.yml) runs the same tests and benchmark for pushes to `main` and for pull
-requests, along with the dashboard's tests and the image builds. Its run on `main` at fb42415
-(2026-11-28) passed 207 unit tests (4 integration tests skip without the stack), 79 agent API
-tests, 75 Vitest tests and 6 Playwright smoke tests.
+requests, along with the dashboard's tests and the image builds. Its run on 2026-11-29 passed
+207 unit tests (4 integration tests skip without the stack), 79 agent API tests, 90 Vitest tests
+and 9 Playwright smoke tests (one desktop-only layout test skips in the phone project).
 
 Run the demo system and investigate a real injected fault:
 
