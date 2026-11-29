@@ -1,0 +1,24 @@
+id: postgres-outage
+title: Postgres stops answering and every order fails
+description: >
+  The orders database stops accepting connections. orders cannot open one, so every request
+  waits out the 1.5 s pool timeout and fails with 503. Its health check reports the database as
+  DOWN and its pool shows threads waiting, which reads like the pool exhaustion scenarios unless
+  postgres itself is checked: postgres fails its own health check and stops reporting metrics,
+  and orders' logs say "Connection refused", not that the pool is empty. No tool can act on the
+  database, so the right action is to page the team that owns it.
+alert:
+  title: Checkout error rate above SLO
+  service: storefront
+  details: POST /checkout and GET /orders/{id} are failing with 5xx responses; latency is elevated too.
+fault:
+  type: postgres_outage
+  target: postgres
+expected:
+  root_cause_service: postgres
+  category: dependency_outage
+  action: {type: escalate, target_service: postgres}
+relevant_services: [postgres, orders, storefront]
+required_evidence:
+  - {tool: get_service_health}
+  - {tool: search_logs, service: orders}

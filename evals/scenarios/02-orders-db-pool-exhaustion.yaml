@@ -15,6 +15,6 @@ expected:
   root_cause_service: orders
   category: resource_exhaustion
   action: {type: restart_service, target_service: orders}
-relevant_services: [orders, storefront]
+relevant_services: [orders, postgres, storefront]
 required_evidence:
   - {tool: search_logs, service: orders}

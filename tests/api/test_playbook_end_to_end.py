@@ -41,3 +41,32 @@ async def test_playbook_diagnoses_a_bad_deploy_and_rolls_it_back(settings, tmp_p
         done = await wait_for(client, investigation_id, TERMINAL)
     assert done["status"] == "executed", done.get("error")
     assert done["action_result"]["output"]["status"] == "rolled_back"
+
+
+async def test_a_database_root_cause_ends_as_a_recommendation(settings, tmp_path):
+    """No tool acts on postgres: the run finishes advisory and has nothing to decide."""
+    spec = tmp_path / "simulation.json"
+    spec.write_text(
+        SimulationSpec(fault=FaultSpec(type="postgres_outage", target="postgres")).model_dump_json()
+    )
+    app = create_app(replace(settings, backend="simulated", simulation=spec))
+    async with serve(app) as client:
+        created = await client.post(
+            "/investigations",
+            json={"alert": "Checkout error rate above SLO", "service": "storefront"},
+        )
+        investigation_id = created.json()["id"]
+        done = await wait_for(client, investigation_id, TERMINAL)
+        assert done["status"] == "advisory", done.get("error")
+        assert (done["root_cause_service"], done["category"]) == ("postgres", "dependency_outage")
+        assert done["proposed_action"]["type"] == "escalate"
+        assert done["proposed_action"]["target_service"] == "postgres"
+        assert done["approval_request"] is None
+        assert done["action_result"] is None
+        calls = [e["data"] for e in done["trace"] if e["kind"] == "tool_call"]
+        health = next(c for c in calls if c["tool"] == "get_service_health")
+        assert "postgres" in health["summary"]
+        decision = await client.post(
+            f"/investigations/{investigation_id}/decision", json={"decision": "approve"}
+        )
+    assert decision.status_code == 409

@@ -7,8 +7,14 @@ from pydantic import ValidationError
 from opsdemo.control_plane.chaos import ALLOWED_TARGETS, CATEGORY, FaultType
 from opsdemo.control_plane.deploys import BASELINES, BENIGN_CHANGES, DeployRequest
 from opspilot_evals.environments import distractor_deploy
-from opspilot_evals.scenario import FAULT_CATEGORY, Scenario, load_scenarios
-from opspilot_mcp.backends.simulated import HARMLESS_CONFIG_CHANGES, Distractor
+from opspilot_evals.scenario import (
+    FAULT_CATEGORY,
+    SIMULATED_ONLY,
+    Scenario,
+    load_scenarios,
+    runs_live,
+)
+from opspilot_mcp.backends.simulated import DATABASE_FAULTS, HARMLESS_CONFIG_CHANGES, Distractor
 
 SCENARIOS = Path(__file__).resolve().parents[2] / "evals" / "scenarios"
 READ_TOOLS = {"get_service_health", "query_metric", "search_logs", "get_recent_deploys"}
@@ -24,7 +30,34 @@ def test_unique_scenarios_cover_every_injectable_fault(scenarios):
     assert len({s.id for s in scenarios}) == len(scenarios)
     covered = {(s.fault.type, s.fault.target) for s in scenarios}
     injectable = {(t.value, target) for t, targets in ALLOWED_TARGETS.items() for target in targets}
-    assert covered == injectable
+    simulated_only = {(fault, "postgres") for fault in SIMULATED_ONLY}
+    assert covered == injectable | simulated_only
+
+
+def test_simulated_only_faults_are_exactly_the_ones_the_control_plane_lacks():
+    assert set(FAULT_CATEGORY) - {t.value for t in FaultType} == SIMULATED_ONLY
+    assert DATABASE_FAULTS == SIMULATED_ONLY
+
+
+def test_postgres_root_causes_have_a_decoy_and_no_automated_action(scenarios):
+    postgres = [s for s in scenarios if s.expected.root_cause_service == "postgres"]
+    assert {s.fault.type for s in postgres} == SIMULATED_ONLY
+    for scenario in postgres:
+        # Nothing can act on the database: the agent should page its owners, not roll back.
+        assert scenario.expected.action.model_dump() == {
+            "type": "escalate",
+            "target_service": "postgres",
+        }
+        assert not runs_live(scenario)
+    # Database symptoms whose cause is orders' own pool, and checking postgres is part of it.
+    decoys = [
+        s
+        for s in scenarios
+        if s.alert.service == "orders"
+        and s.fault.type == "db_pool_exhaustion"
+        and any(r.tool == "query_metric" and r.service == "postgres" for r in s.required_evidence)
+    ]
+    assert decoys
 
 
 def test_scenarios_include_both_kinds_of_distractor(scenarios):
@@ -36,12 +69,12 @@ def test_scenarios_include_both_kinds_of_distractor(scenarios):
 
 def test_ground_truth_categories_match_the_control_plane():
     assert {t.value: c for t, c in CATEGORY.items()} == {
-        k: v.value for k, v in FAULT_CATEGORY.items()
+        k: v.value for k, v in FAULT_CATEGORY.items() if k not in SIMULATED_ONLY
     }
 
 
-def test_every_fault_is_injectable_by_the_control_plane(scenarios):
-    for scenario in scenarios:
+def test_every_live_fault_is_injectable_by_the_control_plane(scenarios):
+    for scenario in filter(runs_live, scenarios):
         assert scenario.fault.target in ALLOWED_TARGETS[FaultType(scenario.fault.type)]
 
 

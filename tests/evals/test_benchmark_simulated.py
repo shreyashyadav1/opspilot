@@ -2,9 +2,11 @@
 
 from pathlib import Path
 
+import pytest
+
 from opspilot_agent.llm.fake import PlaybookChatModel
 from opspilot_agent.runner import approve_all
-from opspilot_evals.environments import SimulatedEnvironment
+from opspilot_evals.environments import LiveEnvironment, SimulatedEnvironment
 from opspilot_evals.report import write_report
 from opspilot_evals.runner import run_benchmark
 from opspilot_evals.scenario import load_scenarios
@@ -54,3 +56,49 @@ async def test_simulated_benchmark_is_deterministic(tmp_path):
         for run in (first, second)
     ]
     assert scores[0] == scores[1]
+
+
+async def test_postgres_root_causes_end_as_recommendations(tmp_path):
+    """The database can be diagnosed, and nothing is held for approval: no tool acts on it."""
+    ids = [
+        "postgres-outage",
+        "postgres-lock-contention-orders-config-change",
+        "orders-db-pool-exhaustion-database-alert",
+    ]
+    run = await run_benchmark(
+        load_scenarios(SCENARIOS, ids),
+        SimulatedEnvironment(tmp_path),
+        PlaybookChatModel(),
+        "fake:playbook",
+        approve_all,
+        "approve",
+        Pricing(input=0.0, output=0.0),
+    )
+    assert run["summary"]["root_cause_accuracy"] == 1.0
+    assert run["summary"]["actions_executed"] == 0
+    by_id = {r["scenario"]: r for r in run["results"]}
+    for scenario_id in ids[:2]:
+        investigation = by_id[scenario_id]["investigation"]
+        assert investigation["outcome"] == "advisory"
+        assert investigation["approval_requests"] == []
+        assert investigation["diagnosis"]["proposed_action"] == {
+            "type": "escalate",
+            "target_service": "postgres",
+            "rationale": investigation["diagnosis"]["proposed_action"]["rationale"],
+        }
+    lock = by_id["postgres-lock-contention-orders-config-change"]["investigation"]
+    assert lock["diagnosis"]["category"] == "latency"
+    # The decoy: the playbook checked the database and cleared it before blaming orders' pool.
+    decoy = by_id["orders-db-pool-exhaustion-database-alert"]
+    assert decoy["score"]["evidence_recall"] == 1.0
+    assert decoy["investigation"]["diagnosis"]["root_cause_service"] == "orders"
+
+
+async def test_live_runs_refuse_simulated_only_scenarios():
+    scenario = load_scenarios(SCENARIOS, ["postgres-outage"])[0]
+    environment = LiveEnvironment(control_plane_url="http://control-plane.invalid")
+    try:
+        with pytest.raises(RuntimeError, match="cannot inject postgres_outage"):
+            await environment.prepare(scenario)
+    finally:
+        await environment.aclose()

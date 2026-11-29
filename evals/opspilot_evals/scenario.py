@@ -10,7 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from opspilot_agent.schemas import ActionType, FaultCategory, ServiceName
 from opspilot_mcp.backends.simulated import Distractor, FaultSpec
 
-# Ground-truth category per fault type; must match the control plane's chaos API.
+# Ground-truth category per fault type; must match the control plane's chaos API for every
+# fault it can inject.
 FAULT_CATEGORY: dict[str, FaultCategory] = {
     "latency_spike": FaultCategory.LATENCY,
     "error_spike": FaultCategory.ERROR_RATE,
@@ -18,7 +19,12 @@ FAULT_CATEGORY: dict[str, FaultCategory] = {
     "bad_config_deploy": FaultCategory.BAD_DEPLOY,
     "dependency_outage": FaultCategory.DEPENDENCY_OUTAGE,
     "memory_leak": FaultCategory.RESOURCE_EXHAUSTION,
+    "postgres_outage": FaultCategory.DEPENDENCY_OUTAGE,
+    "db_lock_contention": FaultCategory.LATENCY,
 }
+# Faults only the simulated backend can produce: the control plane cannot inject them into the
+# live stack yet, so live runs skip their scenarios.
+SIMULATED_ONLY: frozenset[str] = frozenset({"postgres_outage", "db_lock_contention"})
 
 
 class _Strict(BaseModel):
@@ -68,6 +74,10 @@ class Scenario(_Strict):
         if self.fault.target not in self.relevant_services:
             raise ValueError("relevant_services must include the fault target")
         return self
+
+
+def runs_live(scenario: Scenario) -> bool:
+    return scenario.fault.type not in SIMULATED_ONLY
 
 
 def load_scenarios(directory: Path, only: list[str] | None = None) -> list[Scenario]:
