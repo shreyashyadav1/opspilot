@@ -141,9 +141,14 @@ Telemetry, kept consistent across both languages:
   Spans are always created; export to the trace backend is opt in
   (`OPSPILOT_TRACING_ENABLED`, see 3.6).
 - **Health**: `/health` (Python) and `/actuator/health` (Spring, includes the database check).
-  Postgres is checked over its own protocol: the MCP server sends the SSLRequest that a
-  `pg_isready`-style probe sends and treats any answer as "the server is up". It needs no login,
-  and Postgres does not log a client that hangs up after it.
+  Postgres is checked over its own protocol, the way `pg_isready` decides: the MCP server opens
+  a session as a user that is not a real login, reads the server's first answer and hangs up
+  without sending a password. An authentication request, or an error about that login, means
+  the server is up and accepting sessions. SQLSTATE 57P03 (starting up, shutting down,
+  recovering) means it is up but rejecting them, and so does 53300 (too many connections), which
+  `pg_isready` counts as up. No answer means unreachable. With password authentication (the
+  compose default) the server logs nothing for the probe; with trust authentication it logs a
+  failed login for the probe user.
 - **Deploys**: the control plane records every deploy and rollback with version, author,
   change summary and config diff. It seeds a realistic history on startup.
 
@@ -207,9 +212,9 @@ Design choices:
   call directly.
 - **Pluggable backends.** A `TelemetryBackend` interface has two implementations:
   - `live`: Prometheus HTTP API, container logs via the Docker CLI, service health endpoints, a
-    protocol probe for Postgres and the control-plane deploy API. Reading logs from the container runtime keeps the services
-    12-factor (stdout only) without running a log store; a Loki backend is the natural
-    replacement for Kubernetes.
+    protocol probe for Postgres and the control-plane deploy API. Reading logs from the
+    container runtime keeps the services 12-factor (stdout only) without running a log store;
+    a Loki backend is the natural replacement for Kubernetes.
   - `simulated`: deterministic synthetic telemetry generated from a fault specification. It
     mirrors the failure signatures of the live system and exists so the agent, the tools and
     the benchmark can be tested without Docker. It is not used for reported results.

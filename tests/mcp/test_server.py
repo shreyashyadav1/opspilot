@@ -44,6 +44,24 @@ async def test_health_of_all_services(server):
     assert services == ["storefront", "orders", "payments", "postgres"]
 
 
+async def test_one_broken_health_check_does_not_hide_the_others(simulate):
+    backend = simulate()
+    healthy = backend.health
+
+    async def health(service: str):
+        if service == "postgres":
+            raise OverflowError("port must be 0-65535")
+        return await healthy(service)
+
+    backend.health = health
+    error, payload = await call(build_server(backend), "get_service_health", {})
+    assert not error
+    reports = {s["service"]: s for s in payload["services"]}
+    assert reports["postgres"]["status"] == "unreachable"
+    assert reports["postgres"]["detail"] == "health check failed: OverflowError"
+    assert {reports[s]["status"] for s in ("storefront", "orders", "payments")} == {"healthy"}
+
+
 async def test_postgres_has_health_and_server_metrics_but_no_logs_or_deploys(server):
     error, payload = await call(server, "get_service_health", {"service": "postgres"})
     assert not error

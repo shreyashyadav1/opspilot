@@ -9,6 +9,7 @@ before a backend is called, and results are compact JSON summaries.
 from __future__ import annotations
 
 import json
+import logging
 from typing import Annotated, Any
 
 from mcp.server.fastmcp import FastMCP
@@ -18,10 +19,10 @@ from opentelemetry import trace
 from pydantic import Field
 
 from opspilot_mcp.backends.base import TelemetryBackend
-from opspilot_mcp.catalog import COMPONENTS, ComponentName, ServiceName
+from opspilot_mcp.catalog import CATALOG, COMPONENTS, ComponentName, ServiceName
 from opspilot_mcp.logsearch import search_logs as run_log_search
 from opspilot_mcp.metrics import METRICS, MetricName, summarize_metric
-from opspilot_mcp.models import BackendError, LogLevel
+from opspilot_mcp.models import BackendError, HealthReport, LogLevel
 from opspilot_observability.tracing import context_from_environ
 
 READ_ONLY = ToolAnnotations(
@@ -31,6 +32,7 @@ DESTRUCTIVE = ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False
 )
 WRITE_TOOLS = frozenset({"rollback_deploy"})
+log = logging.getLogger(__name__)
 
 INSTRUCTIONS = (
     "Observability tools for the OpsPilot demo system (storefront -> orders -> postgres and "
@@ -57,6 +59,19 @@ def build_server(
     # tool call it handles is a child of that investigation's trace.
     investigation_context = context_from_environ()
 
+    async def _checked_health(service: str) -> HealthReport:
+        """One component's health; a check that breaks must not hide the others."""
+        try:
+            return await backend.health(service)
+        except Exception as exc:
+            log.warning("health check of %s failed", service, exc_info=True)
+            return HealthReport(
+                service=service,
+                status="unreachable",
+                detail=f"health check failed: {type(exc).__name__}",
+                depends_on=list(CATALOG[service].depends_on),
+            )
+
     def tool_span(tool: str, **attributes: Any) -> Any:
         return tracer.start_as_current_span(
             f"mcp.tool/{tool}",
@@ -74,7 +89,7 @@ def build_server(
         args = json.dumps({"service": service})
         with tool_span("get_service_health", **{"opspilot.tool.args": args}):
             targets = [service] if service else list(COMPONENTS)
-            reports = [await backend.health(s) for s in targets]
+            reports = [await _checked_health(s) for s in targets]
             return _result({"services": [r.model_dump(exclude_none=True) for r in reports]})
 
     @mcp.tool(annotations=READ_ONLY)

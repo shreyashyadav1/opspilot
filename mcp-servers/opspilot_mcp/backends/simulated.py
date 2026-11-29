@@ -487,8 +487,8 @@ class SimulatedBackend:
         states, db = self._world(self.now)
         depends_on = list(CATALOG[service].depends_on)
         if service == "postgres":
-            # Mirrors the live backend's protocol probe: it shows whether the server answers,
-            # not which version it runs.
+            # Mirrors the live backend's protocol probe: it shows whether the server accepts
+            # sessions, not which version it runs.
             if not db.up:
                 return HealthReport(
                     service=service,
