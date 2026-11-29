@@ -99,6 +99,29 @@ export function useInvestigation(investigationId: string) {
   return { data, error, live, accept, refresh };
 }
 
+/**
+ * Whether an element is on screen, as an IntersectionObserver reports it. Null while there is
+ * nothing to watch, before the first report, and where IntersectionObserver is unavailable, so
+ * callers can tell "not known" from "off screen".
+ */
+export function useOnScreen(element: Element | null, enabled = true): boolean | null {
+  const [report, setReport] = useState<{ element: Element; onScreen: boolean } | null>(null);
+  useEffect(() => {
+    if (!enabled || !element || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (entry) setReport({ element, onScreen: entry.isIntersecting });
+    });
+    observer.observe(element);
+    return () => {
+      observer.disconnect();
+      setReport(null);
+    };
+  }, [element, enabled]);
+  // A report about an element that is no longer watched says nothing about the current one.
+  return enabled && report?.element === element ? report.onScreen : null;
+}
+
 function subscribeToStorage(onChange: () => void) {
   window.addEventListener("storage", onChange);
   return () => window.removeEventListener("storage", onChange);

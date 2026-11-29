@@ -364,7 +364,10 @@ exist and labels the playbook as a rule-based baseline and simulated runs as har
 The decision panel states a proposed rollback in the operator's terms: the running version and
 the one it returns to, the deploy it undoes and the config keys it puts back, all read from the
 agent's own deploy-history call (and, once it ran, from the tool's record of the rollback). The
-diagnosis links each piece of evidence to the numbered tool call it came from.
+diagnosis links each piece of evidence to the numbered tool call it came from. On narrow screens
+the decision panel follows the diagnosis, a few screens down, so while an action is held a bar at
+the bottom of the viewport names it and jumps to the panel's heading. The bar steps aside while
+the panel is on screen and only navigates: approving stays a press of the panel's own button.
 
 ### 3.6 Observability (`observability/opspilot_observability`)
 

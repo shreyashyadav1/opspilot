@@ -6,10 +6,11 @@ import { useEffect, useState } from "react";
 import { useSWRConfig } from "swr";
 
 import { STATUS, clockTime, dateTime } from "@/lib/format";
-import { useInvestigation } from "@/lib/hooks";
+import { useInvestigation, useOnScreen } from "@/lib/hooks";
 import { DECISION_ANCHOR, gateState } from "@/lib/timeline";
 
 import { CopyButton } from "./CopyButton";
+import { DecisionBar } from "./DecisionBar";
 import { DecisionPanel } from "./DecisionPanel";
 import { DiagnosisPanel } from "./DiagnosisPanel";
 import { ModelBadge } from "./ModelBadge";
@@ -40,6 +41,11 @@ export function InvestigationView({ investigationId }: { investigationId: string
   useEffect(() => {
     if (data) document.title = `${data.alert.title} | OpsPilot`;
   }, [data]);
+
+  // The next-step column, watched while a decision is held: the decision bar steps aside while
+  // the panel is on screen.
+  const [side, setSide] = useState<HTMLDivElement | null>(null);
+  const sideOnScreen = useOnScreen(side, status === "awaiting_approval");
 
   if (!data) {
     return (
@@ -74,7 +80,8 @@ export function InvestigationView({ investigationId }: { investigationId: string
   // The diagnosis always heads the evidence trail. The right-hand column holds the next step: the
   // decision when an action is held at (or went through) the approval gate, otherwise what the
   // agent is doing or recommends. Reading order is the same on every screen: diagnosis, next
-  // step, trail.
+  // step, trail. On narrow screens that puts a held decision a few screens down, so a bar at the
+  // bottom of the viewport points at it until it is on screen.
   const decided = Boolean(data.approval_request && gateState(data));
   const pending = data.status === "awaiting_approval";
 
@@ -152,7 +159,7 @@ export function InvestigationView({ investigationId }: { investigationId: string
             <DiagnosisPanel investigation={data} />
           </div>
         ) : null}
-        <div className={styles.side}>
+        <div className={styles.side} ref={setSide}>
           {decided ? (
             <DecisionPanel investigation={data} onDecided={accept} />
           ) : (
@@ -164,6 +171,9 @@ export function InvestigationView({ investigationId }: { investigationId: string
           <Timeline key={data.id} investigation={data} />
         </div>
       </div>
+
+      {/* Last, as it is drawn: at the bottom of the viewport, then under the trail. */}
+      {pending ? <DecisionBar investigation={data} shown={sideOnScreen === false} /> : null}
     </div>
   );
 }
