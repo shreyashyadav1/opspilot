@@ -28,7 +28,7 @@ from langgraph.types import interrupt
 from opentelemetry import trace
 from pydantic import ValidationError
 
-from opspilot_agent.prompts import SUBMIT_TOOL, nudge, system_prompt
+from opspilot_agent.prompts import SUBMIT_TOOL, nudge, served_postgres_metrics, system_prompt
 from opspilot_agent.schemas import ApprovalDecision, Diagnosis, SubmittedDiagnosis
 
 MAX_ARGS_SUMMARY_CHARS = 300
@@ -108,7 +108,7 @@ def build_graph(
     offered = [*read_tools, submit_tool_schema()]
     model_with_tools = model.bind_tools(offered)
     model_forced = model.bind_tools(offered, tool_choice=SUBMIT_TOOL)
-    system = SystemMessage(system_prompt(config.max_turns))
+    system = SystemMessage(system_prompt(config.max_turns, served_postgres_metrics(read_tools)))
 
     tracer = (tracer_provider or trace.get_tracer_provider()).get_tracer("opspilot.agent")
     model_name = (

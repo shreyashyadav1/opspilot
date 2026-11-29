@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from typing import Any
+
 from opspilot_mcp.catalog import dependency_summary
+from opspilot_mcp.metrics import defined_for
 
 SUBMIT_TOOL = "submit_diagnosis"
 
@@ -17,7 +21,7 @@ How to investigate:
 1. Start broad: get_service_health (no arguments) and get_recent_deploys.
 2. Compare metrics with their baseline using query_metric: error_rate, latency_p95, \
 upstream_error_rate, request_rate, memory_used_mb, and db_pool_active / db_pool_pending for \
-orders. For postgres: up, pg_lock_waits, pg_longest_transaction_s and pg_connections.
+orders. {postgres_metrics}
 3. Read the errors of services that look wrong with search_logs (level WARN or ERROR). \
 Follow a trace_id across services when that helps. postgres has no logs of its own here: its \
 errors show up in orders' logs.
@@ -57,10 +61,48 @@ NUDGE = (
 )
 
 
-def system_prompt(max_turns: int) -> str:
-    return SYSTEM_PROMPT.format(
-        submit=SUBMIT_TOOL, catalog=dependency_summary(), max_turns=max_turns
+def system_prompt(max_turns: int, postgres_metrics: Sequence[str] = ()) -> str:
+    """`postgres_metrics`: what query_metric offers for postgres (see served_postgres_metrics)."""
+    metrics = (
+        f"For postgres: {', '.join(postgres_metrics)}."
+        if postgres_metrics
+        else "No metrics are collected for postgres here: check it with get_service_health."
     )
+    return SYSTEM_PROMPT.format(
+        submit=SUBMIT_TOOL,
+        catalog=dependency_summary(),
+        max_turns=max_turns,
+        postgres_metrics=metrics,
+    )
+
+
+def _parameters(tool: Any) -> dict[str, Any]:
+    """A tool's JSON-schema parameters, from a LangChain tool or an OpenAI-format tool dict."""
+    if isinstance(tool, dict):
+        return tool.get("function", {}).get("parameters") or {}
+    schema = getattr(tool, "args_schema", None)
+    if isinstance(schema, dict):
+        return schema
+    return schema.model_json_schema() if schema is not None else {}
+
+
+def _name(tool: Any) -> str | None:
+    return tool.get("function", {}).get("name") if isinstance(tool, dict) else tool.name
+
+
+def served_postgres_metrics(tools: Sequence[Any]) -> tuple[str, ...]:
+    """The metrics query_metric offers for postgres, read from the tool's own schema.
+
+    The MCP server builds query_metric's choices from what its backend can serve, so this is
+    empty against a stack that collects no Postgres metrics (the live one today), and the
+    prompt and the playbook then do not ask for them.
+    """
+    tool = next((t for t in tools if _name(t) == "query_metric"), None)
+    properties = _parameters(tool).get("properties", {}) if tool is not None else {}
+    if "postgres" not in properties.get("service", {}).get("enum", []):
+        return ()
+    offered = properties.get("metric", {}).get("enum", [])
+    return tuple(m for m in defined_for("postgres") if m in offered)
 
 
 def nudge() -> str:

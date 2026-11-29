@@ -6,8 +6,12 @@
   results. It needs no key, is fully reproducible, and serves as the non-LLM baseline in the
   benchmark. Its logic is deliberately simple: health and deploys, then error rate and p95
   latency everywhere, then logs of the most downstream abnormal service. When orders' own
-  database check fails, it also reads the database's lock and transaction metrics, so it can
-  tell a pool that orders drained itself from queries stuck in postgres.
+  database check fails, it also reads the database's lock and transaction metrics (if the
+  tools offer them), so it can tell a pool that orders drained itself from queries stuck in
+  postgres. It blames postgres only when orders cannot use it: orders' database check fails
+  and, for an outage, orders' pool is empty with threads waiting (it cannot open a connection,
+  as opposed to a pool whose connections are all taken). postgres' own health check alone is
+  not enough: it may be aimed at the wrong address.
 """
 
 from __future__ import annotations
@@ -23,12 +27,15 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import PrivateAttr
 
-from opspilot_agent.prompts import SUBMIT_TOOL
+from opspilot_agent.prompts import SUBMIT_TOOL, served_postgres_metrics
 
 DOWNSTREAM_FIRST = ("payments", "orders", "storefront")
 # Where to look for the root cause: the database sits below orders.
 SUSPECT_ORDER = ("postgres", *DOWNSTREAM_FIRST)
 DB_METRICS = ("pg_lock_waits", "pg_longest_transaction_s")
+# A blocking session: someone waits for a lock, and a transaction has been open this long.
+# Absolute, not relative to the window: a lock held longer than the window looks normal there.
+BLOCKING_TRANSACTION_S = 60
 _FIRING = re.compile(r"Firing for about (\d+) minutes")
 
 
@@ -161,18 +168,27 @@ class _Findings:
         return self.health.get(service, {}).get("status", "healthy") != "healthy"
 
     def lock_contention(self) -> bool:
-        m = self.metric("postgres", "pg_lock_waits")
-        latest, normal = m.get("latest"), m.get("min") or 0.0
-        return latest is not None and latest >= 1 and latest > 3 * normal
+        waits = self.metric("postgres", "pg_lock_waits").get("latest")
+        oldest = self.metric("postgres", "pg_longest_transaction_s").get("latest")
+        return (waits or 0) >= 1 and (oldest or 0) >= BLOCKING_TRANSACTION_S
 
     def db_suspected(self) -> bool:
-        """orders' own database check fails, or the database does: look at the database."""
-        failing = self.health.get("orders", {}).get("failing_components", [])
-        return self.unhealthy("postgres") or "db" in failing
+        """orders' own database check fails: the database may be the cause."""
+        return "db" in self.health.get("orders", {}).get("failing_components", [])
+
+    def cannot_connect(self) -> bool:
+        """orders' pool is empty while threads wait: it cannot open a single connection."""
+        active = self.metric("orders", "db_pool_active").get("latest")
+        pending = self.metric("orders", "db_pool_pending").get("latest")
+        return active == 0 and (pending or 0) > 0
+
+    def db_down(self) -> bool:
+        return self.unhealthy("postgres") and self.cannot_connect()
 
     def abnormal(self, service: str) -> bool:
         if service == "postgres":
-            return self.unhealthy(service) or self.lock_contention()
+            # Only a database that orders cannot use explains orders' failures.
+            return self.db_suspected() and (self.db_down() or self.lock_contention())
         return self.unhealthy(service) or self.errors_up(service) or self.slower(service)
 
     def suspect(self) -> str:
@@ -231,17 +247,25 @@ def _db_metric_evidence(findings: _Findings) -> list[dict[str, Any]]:
 def _postgres_diagnosis(findings: _Findings) -> dict[str, Any]:
     """The database is the most downstream abnormal component. Nothing can act on it."""
     health = findings.health.get("postgres", {})
-    down = findings.unhealthy("postgres")
+    # Lock evidence outranks the health check, which may be aimed at the wrong address.
+    down = not findings.lock_contention()
     category = "dependency_outage" if down else "latency"
     evidence: list[dict[str, Any]] = []
     if down:
-        evidence.append(
+        pending = findings.metric("orders", "db_pool_pending").get("latest")
+        evidence += [
             {
                 "source": "health",
                 "service": "postgres",
                 "detail": f"{health.get('status')}: {health.get('detail') or 'no detail'}"[:400],
-            }
-        )
+            },
+            {
+                "source": "metrics",
+                "service": "orders",
+                "detail": f"db_pool_active 0 with {pending} threads waiting: orders cannot open "
+                "a connection",
+            },
+        ]
     evidence += _db_metric_evidence(findings)
     orders = findings.health.get("orders", {})
     if findings.unhealthy("orders"):
@@ -380,6 +404,7 @@ class PlaybookChatModel(_FakeBase):
     ) -> ChatResult:
         turn = sum(isinstance(m, AIMessage) for m in messages)
         findings = _Findings(_observations(messages))
+        db_metrics = set(DB_METRICS) <= set(served_postgres_metrics(kwargs.get("tools") or []))
         if turn == 0:
             calls = [
                 ("get_service_health", {}),
@@ -402,9 +427,14 @@ class PlaybookChatModel(_FakeBase):
             if logs_of == "orders":
                 calls.append(("query_metric", {"service": "orders", "metric": "db_pool_pending"}))
                 if findings.db_suspected():
-                    calls += [
-                        ("query_metric", {"service": "postgres", "metric": m}) for m in DB_METRICS
-                    ]
+                    calls.append(
+                        ("query_metric", {"service": "orders", "metric": "db_pool_active"})
+                    )
+                    if db_metrics:
+                        calls += [
+                            ("query_metric", {"service": "postgres", "metric": m})
+                            for m in DB_METRICS
+                        ]
         else:
             calls = [(SUBMIT_TOOL, playbook_diagnosis(findings))]
         message = AIMessage(
