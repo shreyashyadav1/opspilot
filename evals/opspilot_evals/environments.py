@@ -13,7 +13,7 @@ from typing import Any, Protocol
 import httpx
 
 from opspilot_agent.mcp_client import stdio_connection
-from opspilot_evals.scenario import FAULT_CATEGORY, Scenario, runs_live
+from opspilot_evals.scenario import FAULT_CATEGORY, Scenario, live_gaps
 from opspilot_evals.scoring import GroundTruth
 from opspilot_mcp.backends.live import LiveBackend
 from opspilot_mcp.backends.simulated import HARMLESS_CONFIG_CHANGES, Distractor, SimulationSpec
@@ -144,10 +144,8 @@ class LiveEnvironment:
             await asyncio.sleep(2)
 
     async def prepare(self, scenario: Scenario) -> Prepared:
-        if not runs_live(scenario):
-            raise RuntimeError(
-                f"{scenario.id}: the control plane cannot inject {scenario.fault.type} yet"
-            )
+        if gaps := live_gaps(scenario):
+            raise RuntimeError(f"{scenario.id} cannot run live: {'; '.join(gaps)}")
         await self._post("/chaos/reset")
         await self.wait_until_healthy()
         await asyncio.sleep(self.cooldown_seconds)

@@ -5,7 +5,8 @@ description: >
   available" and the health check reports the database as DOWN. Postgres is fine: it answers its
   health check, no session waits on a lock and no transaction is old. Its connections are open
   but idle, held by orders' export job, which leaks them (Hikari's leak detection names the job).
-  Blaming postgres would page the wrong team and leave the leak running.
+  Blaming postgres would page the wrong team and leave the leak running. Live runs skip it for
+  now: clearing postgres takes its server metrics, which the live stack does not collect.
 alert:
   title: Orders database errors
   service: orders

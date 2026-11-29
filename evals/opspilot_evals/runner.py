@@ -19,8 +19,14 @@ from opspilot_agent.mcp_client import mcp_toolset
 from opspilot_agent.prompts import alert_message
 from opspilot_agent.runner import ApprovalHandler, run_investigation
 from opspilot_evals.environments import Environment
-from opspilot_evals.scenario import Scenario
-from opspilot_evals.scoring import Pricing, ScenarioScore, aggregate, score_investigation
+from opspilot_evals.scenario import FAULT_CATEGORY, Scenario
+from opspilot_evals.scoring import (
+    GroundTruth,
+    Pricing,
+    ScenarioScore,
+    aggregate,
+    score_investigation,
+)
 from opspilot_observability.tracing import subprocess_env
 
 log = logging.getLogger(__name__)
@@ -65,7 +71,28 @@ async def run_scenario(
     start_retries: int = 1,
     retry_delay_s: float = 30.0,
 ) -> dict[str, Any]:
-    prepared = await environment.prepare(scenario)
+    try:
+        prepared = await environment.prepare(scenario)
+    except Exception as exc:  # a scenario that cannot be set up must not discard the others
+        log.exception("scenario %s could not be prepared", scenario.id)
+        try:
+            await environment.cleanup()
+        except Exception:
+            log.exception("cleanup after %s failed", scenario.id)
+        truth = GroundTruth(
+            service=scenario.fault.target, category=FAULT_CATEGORY[scenario.fault.type].value
+        )
+        score = score_investigation(scenario, truth, {}, pricing)
+        return {
+            "scenario": scenario.id,
+            "expected": f"{scenario.expected.root_cause_service} / {scenario.expected.category}",
+            "ground_truth": truth.model_dump(),
+            "error": f"setup failed: {describe_error(exc)}",
+            "attempts": 0,
+            "retried_errors": [],
+            "score": score.model_dump(),
+            "investigation": {},
+        }
     alert = alert_message(
         scenario.alert.title,
         scenario.alert.service,
@@ -134,7 +161,9 @@ async def run_benchmark(
     config: AgentConfig | None = None,
     start_retries: int = 1,
     retry_delay_s: float = 30.0,
+    skipped: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    """`skipped`: scenarios left out because they cannot run in this environment, with why."""
     config = config or AgentConfig()
     started = datetime.now(UTC)
     results = []
@@ -166,6 +195,7 @@ async def run_benchmark(
             "max_turns": config.max_turns,
             "start_retries": start_retries,
             "commit": git_commit(),
+            "skipped": skipped or {},
         },
         "summary": {
             **aggregate(scores, errors=sum(r["error"] is not None for r in results)),

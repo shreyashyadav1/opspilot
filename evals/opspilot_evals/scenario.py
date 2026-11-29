@@ -8,6 +8,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from opspilot_agent.schemas import ActionType, FaultCategory, ServiceName
+from opspilot_mcp.backends.live import served_metrics as live_metrics
 from opspilot_mcp.backends.simulated import Distractor, FaultSpec
 
 # Ground-truth category per fault type; must match the control plane's chaos API for every
@@ -76,8 +77,24 @@ class Scenario(_Strict):
         return self
 
 
+def live_gaps(scenario: Scenario) -> list[str]:
+    """Why the scenario cannot run on the live stack yet; empty if it can.
+
+    Either the control plane cannot inject its fault, or it requires evidence the live stack
+    does not collect (metrics of postgres), which would cap its evidence recall there.
+    """
+    gaps = []
+    if scenario.fault.type in SIMULATED_ONLY:
+        gaps.append(f"the control plane cannot inject {scenario.fault.type}")
+    for requirement in scenario.required_evidence:
+        service = requirement.service
+        if requirement.tool == "query_metric" and service and not live_metrics(service):
+            gaps.append(f"the live stack collects no metrics for {service}")
+    return gaps
+
+
 def runs_live(scenario: Scenario) -> bool:
-    return scenario.fault.type not in SIMULATED_ONLY
+    return not live_gaps(scenario)
 
 
 def load_scenarios(directory: Path, only: list[str] | None = None) -> list[Scenario]:

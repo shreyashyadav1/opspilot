@@ -91,7 +91,17 @@ async def test_postgres_root_causes_end_as_recommendations(tmp_path):
     # The decoy: the playbook checked the database and cleared it before blaming orders' pool.
     decoy = by_id["orders-db-pool-exhaustion-database-alert"]
     assert decoy["score"]["evidence_recall"] == 1.0
-    assert decoy["investigation"]["diagnosis"]["root_cause_service"] == "orders"
+    checked = {
+        call["args"]["metric"]
+        for call in decoy["investigation"]["tool_calls"]
+        if call["ok"] and call["args"].get("service") == "postgres"
+    }
+    assert checked == {"pg_lock_waits", "pg_longest_transaction_s"}
+    diagnosis = decoy["investigation"]["diagnosis"]
+    assert diagnosis["root_cause_service"] == "orders"
+    cleared = [e for e in diagnosis["evidence"] if e["service"] == "postgres"]
+    assert [e["source"] for e in cleared] == ["metrics"]
+    assert cleared[0]["detail"].startswith("pg_lock_waits 0.0 sessions")
 
 
 async def test_live_runs_refuse_simulated_only_scenarios():

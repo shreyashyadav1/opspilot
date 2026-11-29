@@ -28,6 +28,11 @@ def render_markdown(run: dict[str, Any]) -> str:
         f"- Scenarios: {summary['scenarios']} (repeats per scenario: {meta['repeats']}), "
         f"errors: {summary['errors']}, approval policy: {meta['approval']}",
     ]
+    if skipped := meta.get("skipped"):
+        lines.append(
+            f"- Skipped, cannot run in this environment yet ({len(skipped)}): "
+            + "; ".join(f"`{scenario}` ({reason})" for scenario, reason in skipped.items())
+        )
     if summary.get("retried"):
         lines.append(
             f"- Re-run after failing before the first step: {summary['retried']} "
