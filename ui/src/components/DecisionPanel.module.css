@@ -3,9 +3,10 @@
  * the gate mark take the outcome's color once someone decides.
  */
 .panel {
+  --panel-padding: var(--space-5);
   display: grid;
   gap: var(--space-4);
-  padding: var(--space-5);
+  padding: var(--panel-padding);
   background: var(--panel);
   border: 1px solid var(--rule);
   border-radius: var(--radius-l);
@@ -16,11 +17,22 @@
   scroll-margin-top: var(--space-4);
 }
 
-/* Arriving here from "Review the proposal and decide" shows where you landed. */
+/* Links to the decision land on the heading; the panel's frame stays in view above it. */
+.title {
+  scroll-margin-top: calc(var(--space-4) + var(--panel-padding) + 1px);
+}
+
+/* Arriving here from a link to the decision shows where you landed: the ring goes round the
+   whole panel, so the heading that takes the focus draws none of its own. */
 .panel:focus-visible,
-.panel:target {
+.panel:target,
+.panel:has(.title:target) {
   outline: 2px solid var(--focus);
   outline-offset: 3px;
+}
+
+.title:target {
+  outline: none;
 }
 
 .pending {
@@ -180,7 +192,7 @@
 
 @media (max-width: 480px) {
   .panel {
-    padding: var(--space-4);
+    --panel-padding: var(--space-4);
   }
 
   .facts > div,

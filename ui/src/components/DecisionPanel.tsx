@@ -3,10 +3,10 @@
 import { useEffect, useId, useRef, useState } from "react";
 
 import { ApiError, api } from "@/lib/api";
-import { rollbackPlan, type RollbackPlan } from "@/lib/change";
+import { actionNoun, decisionQuestion, rollbackPlan } from "@/lib/change";
 import { actionLabel, clockTime, percent } from "@/lib/format";
 import { useMe, useStoredValue } from "@/lib/hooks";
-import { callNumbers, gateState, type GateState } from "@/lib/timeline";
+import { DECISION_ANCHOR, callNumbers, gateState, type GateState } from "@/lib/timeline";
 import type { InvestigationDetail } from "@/lib/types";
 
 import { ChangeTrack } from "./ChangeTrack";
@@ -24,18 +24,12 @@ const RUNS: Record<GateState, string> = {
   rejected: "Would have run",
 };
 
-function verb(tool: string): string {
-  return tool === "rollback_deploy" ? "rollback" : "action";
-}
-
-function title(state: GateState, noun: string, target: string, plan: RollbackPlan | null): string {
+function title(state: GateState, investigation: InvestigationDetail, noun: string): string {
   const Noun = noun.charAt(0).toUpperCase() + noun.slice(1);
   switch (state) {
     case "pending":
       // The question says exactly what approving does, when the evidence says it.
-      return plan?.from && plan.to
-        ? `Roll ${target} back from ${plan.from} to ${plan.to}?`
-        : `Approve the ${noun} of ${target}?`;
+      return decisionQuestion(investigation) ?? `Approve the ${noun}?`;
     case "rejected":
       return `${Noun} rejected`;
     case "failed":
@@ -89,7 +83,7 @@ export function DecisionPanel({
 
   if (!request || !state) return null;
   const action = request.action;
-  const noun = verb(request.tool);
+  const noun = actionNoun(request.tool);
   const plan = rollbackPlan(investigation);
   const numbers = callNumbers(investigation.trace);
   const alertAt = investigation.trace[0]?.at ?? investigation.created_at;
@@ -123,12 +117,15 @@ export function DecisionPanel({
     <section
       id="decision"
       className={`${styles.panel} ${styles[state]}`}
-      aria-labelledby={`${ids}-title`}
+      aria-labelledby={DECISION_ANCHOR}
       tabIndex={-1}
     >
       <div className={styles.heading}>
         <GateMark className={styles.mark} />
-        <h2 id={`${ids}-title`}>{title(state, noun, action.target_service, plan)}</h2>
+        {/* Links to the decision land here, so a screen reader starts at the question. */}
+        <h2 id={DECISION_ANCHOR} className={styles.title} tabIndex={-1}>
+          {title(state, investigation, noun)}
+        </h2>
       </div>
 
       {plan ? (
@@ -229,7 +226,7 @@ export function DecisionPanel({
               size="large"
               onClick={() => void decide("approve")}
               disabled={submitting !== null || !mayDecide}
-              aria-describedby={`${ids}-title ${ids}-approve-effect`}
+              aria-describedby={`${DECISION_ANCHOR} ${ids}-approve-effect`}
             >
               {submitting === "approve" ? "Approving…" : `Approve ${noun}`}
             </Button>

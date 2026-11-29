@@ -38,9 +38,10 @@ describe("Timeline", () => {
     const gate = screen.getByRole("listitem", { name: "Approval gate" });
     expect(gate).toHaveTextContent("Waiting for a decision. Nothing runs until someone approves.");
     expect(gate).toHaveTextContent('rollback_deploy(service="orders") runs only after approval.');
+    // It lands on the decision panel's heading, like every other link to the decision.
     expect(
       within(gate).getByRole("link", { name: "Review the proposal and decide" }),
-    ).toHaveAttribute("href", "#decision");
+    ).toHaveAttribute("href", "#decision-title");
   });
 
   it("shows a rejected action as never executed", () => {

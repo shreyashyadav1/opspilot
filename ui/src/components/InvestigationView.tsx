@@ -7,7 +7,7 @@ import { useSWRConfig } from "swr";
 
 import { STATUS, clockTime, dateTime } from "@/lib/format";
 import { useInvestigation } from "@/lib/hooks";
-import { gateState } from "@/lib/timeline";
+import { DECISION_ANCHOR, gateState } from "@/lib/timeline";
 
 import { CopyButton } from "./CopyButton";
 import { DecisionPanel } from "./DecisionPanel";
@@ -85,7 +85,7 @@ export function InvestigationView({ investigationId }: { investigationId: string
         <div className={styles.titleRow}>
           <h1>{data.alert.title}</h1>
           {pending ? (
-            <a href="#decision" className={styles.badgeLink}>
+            <a href={`#${DECISION_ANCHOR}`} className={styles.badgeLink}>
               <StatusBadge status={data.status} size="large" />
               <span className="visually-hidden">: go to the decision</span>
             </a>

@@ -156,6 +156,19 @@ describe("DecisionPanel", () => {
     );
     expect(container).toBeEmptyDOMElement();
   });
+
+  it("puts the question first for anyone who jumps to it", () => {
+    render(<DecisionPanel investigation={withDeployHistory()} onDecided={() => {}} />);
+    const heading = screen.getByRole("heading", { name: "Roll orders back from 1.8.4 to 1.8.3?" });
+    expect(heading).toHaveAttribute("id", "decision-title");
+    expect(heading).toHaveAttribute("tabindex", "-1");
+    expect(screen.getByRole("region", { name: "Roll orders back from 1.8.4 to 1.8.3?" })).toBe(
+      heading.closest("section"),
+    );
+    expect(screen.getByRole("button", { name: "Approve rollback" })).toHaveAccessibleDescription(
+      "Roll orders back from 1.8.4 to 1.8.3? Rolls orders back to 1.8.3 now.",
+    );
+  });
 });
 
 describe("DecisionPanel with API keys", () => {

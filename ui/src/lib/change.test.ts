@@ -7,7 +7,7 @@ import {
   withDeployHistory,
 } from "@/test/fixtures";
 
-import { configValue, rollbackPlan } from "./change";
+import { actionNoun, configValue, decisionQuestion, rollbackPlan } from "./change";
 import type { TraceEvent } from "./types";
 
 describe("rollbackPlan", () => {
@@ -110,5 +110,20 @@ describe("configValue", () => {
     expect(configValue("http://payments:8080")).toBe("http://payments:8080");
     expect(configValue(3)).toBe("3");
     expect(configValue(undefined)).toBe("not set");
+  });
+});
+
+describe("decisionQuestion", () => {
+  it("asks in versions when the agent's evidence names them", () => {
+    expect(decisionQuestion(withDeployHistory())).toBe("Roll orders back from 1.8.4 to 1.8.3?");
+  });
+
+  it("names the action and its target when the versions are unknown", () => {
+    expect(decisionQuestion(investigation())).toBe("Approve the rollback of orders?");
+    expect(actionNoun("restart_service")).toBe("action");
+  });
+
+  it("asks nothing when no action is held", () => {
+    expect(decisionQuestion(investigation({ approval_request: null }))).toBeNull();
   });
 });
