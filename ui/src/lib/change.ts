@@ -162,6 +162,26 @@ export function rollbackPlan(investigation: InvestigationDetail): RollbackPlan |
   return plan;
 }
 
+/** What a gated tool does, as a noun for headings and buttons: "rollback" or "action". */
+export function actionNoun(tool: string): string {
+  return tool === "rollback_deploy" ? "rollback" : "action";
+}
+
+/**
+ * The question a held action puts to the operator. It says exactly what approving does when the
+ * evidence names the versions ("Roll orders back from 1.8.4 to 1.8.3?"), and names the action
+ * and its target otherwise. Null when nothing is held at the gate.
+ */
+export function decisionQuestion(investigation: InvestigationDetail): string | null {
+  const request = investigation.approval_request;
+  if (!request) return null;
+  const target = request.action.target_service;
+  const plan = rollbackPlan(investigation);
+  return plan?.from && plan.to
+    ? `Roll ${target} back from ${plan.from} to ${plan.to}?`
+    : `Approve the ${actionNoun(request.tool)} of ${target}?`;
+}
+
 /** A config value as it was recorded, for display. */
 export function configValue(value: unknown): string {
   if (value === undefined) return "not set";

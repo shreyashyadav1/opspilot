@@ -5,6 +5,7 @@ import { useState, type ReactNode } from "react";
 
 import { actionLabel, categoryLabel, clockTime, offset, percent } from "@/lib/format";
 import {
+  DECISION_ANCHOR,
   buildTimeline,
   callAnchor,
   callNumbers,
@@ -188,7 +189,7 @@ function Gate({
             </p>
           ) : state === "pending" ? (
             <p className={styles.meta}>
-              <a href="#decision">Review the proposal and decide</a>
+              <a href={`#${DECISION_ANCHOR}`}>Review the proposal and decide</a>
             </p>
           ) : null}
         </div>

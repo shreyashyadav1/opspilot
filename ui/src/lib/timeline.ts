@@ -14,6 +14,9 @@ export function callNumbers(trace: TraceEvent[]): Map<number, number> {
 /** The anchor of a tool call in the timeline. */
 export const callAnchor = (seq: number) => `call-${seq}`;
 
+/** The anchor of the decision panel's heading: every "go to the decision" link lands there. */
+export const DECISION_ANCHOR = "decision-title";
+
 const SOURCE_TOOLS: Record<Evidence["source"], string> = {
   logs: "search_logs",
   metrics: "query_metric",
