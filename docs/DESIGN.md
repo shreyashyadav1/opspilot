@@ -141,6 +141,14 @@ Telemetry, kept consistent across both languages:
   Spans are always created; export to the trace backend is opt in
   (`OPSPILOT_TRACING_ENABLED`, see 3.6).
 - **Health**: `/health` (Python) and `/actuator/health` (Spring, includes the database check).
+  Postgres is checked over its own protocol, the way `pg_isready` decides: the MCP server opens
+  a session as a user that is not a real login, reads the server's first answer and hangs up
+  without sending a password. An authentication request, or an error about that login, means
+  the server is up and accepting sessions. SQLSTATE 57P03 (starting up, shutting down,
+  recovering) means it is up but rejecting them, and so does 53300 (too many connections), which
+  `pg_isready` counts as up. No answer means unreachable. With password authentication (the
+  compose default) the server logs nothing for the probe; with trust authentication it logs a
+  failed login for the probe user.
 - **Deploys**: the control plane records every deploy and rollback with version, author,
   change summary and config diff. It seeds a realistic history on startup.
 
@@ -158,10 +166,20 @@ and log messages look like genuine failures, not like a chaos tool.
 | `bad_config_deploy` | `bad_deploy` | storefront, orders, payments | Records a deploy with a config diff, then applies the bad config | Errors start right after a deploy; the error text matches the changed setting |
 | `dependency_outage` | `dependency_outage` | orders, payments | Service stops serving: 503 everywhere, health fails, scrapes fail | `up == 0`, no fresh logs from the target, connection errors and 5xx in callers |
 | `memory_leak` | `resource_exhaustion` | storefront, payments | Every business request retains a buffer that is never freed (256 KB by default) until a budget (64 MB, below the 160 MB container limit) is used up; clearing the fault frees it, like a restart | `memory_used_mb` climbs for a few minutes, then every request fails with MemoryError; health checks still pass, so it reads like an error spike unless memory or the exception type is checked |
+| `postgres_outage` (simulated only) | `dependency_outage` | postgres | The database stops answering | postgres fails its health check and stops reporting metrics; orders' pool is empty with threads waiting, its health check reports `db` DOWN, and its logs say "Connection refused" |
+| `db_lock_contention` (simulated only) | `latency` | postgres | A session takes an ACCESS EXCLUSIVE lock on the orders table and sits idle in its transaction | postgres answers its health check, but `pg_lock_waits` rises and `pg_longest_transaction_s` grows from the onset; from orders it looks like pool exhaustion (pool full, "Connection is not available", leak warnings that name request threads) |
 
 Each injected fault is stored with its ground truth `{service, category}`, parameters and
 timestamps. `rollback_deploy` on the service that received a bad config resolves that fault,
 which lets the benchmark verify remediation.
+
+The two Postgres faults exist only in the simulated backend so far. The chaos API cannot inject
+them (that needs a database session the control plane opens and holds), and the live stack runs
+no Postgres exporter, so it has no server metrics either. Live benchmark runs skip those
+scenarios, and the database decoy too, since clearing Postgres there takes the server metrics;
+the run's report lists what it skipped and why. Postgres has no deploy history and nothing can
+act on it, so no automated action exists for a Postgres root cause: the expected action is to
+escalate to its owners.
 
 ### 3.2 MCP server (`mcp-servers/opspilot_mcp`)
 
@@ -169,9 +187,9 @@ Built with the official Python MCP SDK (`FastMCP`). Tools:
 
 | Tool | Kind | Returns |
 | --- | --- | --- |
-| `get_service_health(service?)` | read | Status (`healthy`, `unhealthy`, `unreachable`), HTTP code, latency, version, failing components, declared dependencies |
-| `query_metric(service, metric, window_minutes)` | read | A compact summary (latest, baseline, min, max, trend) plus a downsampled series |
-| `search_logs(service, query?, level?, since_minutes, trace_id?, limit)` | read | Counts by level, the top repeated messages with counts, and the most recent matching records |
+| `get_service_health(service?)` | read | Status (`healthy`, `unhealthy`, `unreachable`), HTTP code, latency, version, failing components, declared dependencies. Covers postgres too |
+| `query_metric(service, metric, window_minutes)` | read | A compact summary (latest, baseline, min, max, trend) plus a downsampled series. Offers only what the backend serves: postgres in the simulated backend, not live |
+| `search_logs(service, query?, level?, since_minutes, trace_id?, limit)` | read | Counts by level, the top repeated messages with counts, and the most recent matching records. Services only: Postgres errors show up in orders' logs |
 | `get_recent_deploys(service?, since_minutes)` | read | Deploy and rollback events, newest first, including config diffs |
 | `rollback_deploy(service, reason)` | write | The rollback event recorded by the control plane |
 
@@ -179,8 +197,20 @@ Design choices:
 
 - **Named metrics instead of raw PromQL.** The model picks from `request_rate`, `error_rate`,
   `latency_p50/p95/p99`, `upstream_error_rate`, `db_pool_active`, `db_pool_pending`,
-  `memory_used_mb` and `up`. The server owns the PromQL. This removes a whole class of malformed-query failures and
-  keeps the tool surface small enough to evaluate.
+  `memory_used_mb` and `up` for the services, and `pg_connections`, `pg_lock_waits`,
+  `pg_longest_transaction_s` and `up` for postgres. The server owns the PromQL. This removes a
+  whole class of malformed-query failures and keeps the tool surface small enough to evaluate.
+  A metric that does not exist for a component (`error_rate` on postgres, `pg_lock_waits` on
+  orders) is refused with the list of components it does exist for.
+- **Postgres is observed, not operated.** Health and server metrics cover it; logs, deploy
+  history and `rollback_deploy` take only the three services.
+- **Offer only what the backend serves.** Each backend says which metrics it serves for each
+  component, and `query_metric`'s service and metric choices and its description are built
+  from that when the server starts. The live backend has no source for the Postgres server
+  metrics yet (no exporter), so there `query_metric` does not offer postgres at all, rather than
+  offering it and answering with errors or with empty data that reads like an outage. The
+  agent's prompt and the playbook read what is offered for postgres from the tool's schema, so
+  neither asks for a metric the backend cannot return.
 - **Summaries, not dumps.** Log search groups repeated messages and truncates stack traces;
   metric queries return a handful of points plus summary statistics. Tool output size drives
   token cost more than anything else in the loop.
@@ -188,10 +218,10 @@ Design choices:
   `destructiveHint=true`. The agent uses these annotations to decide which tools the model may
   call directly.
 - **Pluggable backends.** A `TelemetryBackend` interface has two implementations:
-  - `live`: Prometheus HTTP API, container logs via the Docker CLI, service health endpoints and
-    the control-plane deploy API. Reading logs from the container runtime keeps the services
-    12-factor (stdout only) without running a log store; a Loki backend is the natural
-    replacement for Kubernetes.
+  - `live`: Prometheus HTTP API, container logs via the Docker CLI, service health endpoints, a
+    protocol probe for Postgres and the control-plane deploy API. Reading logs from the
+    container runtime keeps the services 12-factor (stdout only) without running a log store;
+    a Loki backend is the natural replacement for Kubernetes.
   - `simulated`: deterministic synthetic telemetry generated from a fault specification. It
     mirrors the failure signatures of the live system and exists so the agent, the tools and
     the benchmark can be tested without Docker. It is not used for reported results.
@@ -249,7 +279,15 @@ proposed_action:    {type: rollback_deploy | restart_service | escalate | none,
 ```
 
 Only `rollback_deploy` is executable today. The other action types are recommendations that
-the operator carries out.
+the operator carries out. Two rules keep a diagnosis to what the tools can support: postgres
+has no deploy history, so `rollback_deploy` targeting it and the `bad_deploy` category on it
+are validation errors. The model gets them back as tool errors and resubmits (three refused
+submissions in a row end the run without a diagnosis), so no one is asked to approve a rollback
+the tool could only refuse. The rules apply when a diagnosis is submitted (`SubmittedDiagnosis`),
+not when a stored one is read back: `approval_gate` re-reads the diagnosis when a paused run
+resumes, so a run an earlier version paused with such a diagnosis must still load, or its
+decision could never be applied. Rejecting it ends it as usual; if it is approved, a rollback of
+postgres is not sent to the tool and the run ends as failed with the reason.
 
 **Models.** Any OpenAI-compatible chat endpoint through `langchain-openai`. The default is Groq
 `openai/gpt-oss-120b` (a reasoning model; its reasoning tokens count against `max_tokens`, set
@@ -288,7 +326,11 @@ required_evidence:
 Runner flow per scenario: reset the environment, let healthy traffic run for a cool-down
 period, apply distractors, inject the fault, wait for the symptoms to show up in telemetry, run
 the agent against the alert (which states how long it has been firing), answer the approval
-request with the configured policy, score, reset. Two environments share this flow:
+request with the configured policy, score, reset. A scenario that cannot be set up (the
+control plane refused the fault, say) is recorded as that scenario's error and the run goes on.
+Two environments share this flow; scenarios the live stack cannot run yet, because the chaos API
+cannot inject their fault or because they require metrics the live backend does not serve, run
+in the simulated one only:
 
 - `simulated`: the MCP server runs with the simulated backend for the scenario. Used in CI
   with `PlaybookChatModel`, so the run is deterministic and needs neither Docker nor a key.
@@ -476,8 +518,11 @@ Rules and caveats:
   (for example raising orders' payments timeout from 2000 to 3000 ms), so "the deploy with a
   config change" is not a reliable shortcut either; the agent has to check that the change can
   explain the symptoms and lines up with their start.
-- The 28 scenarios cover every fault type on every service it can target, at mild and severe
-  settings, with zero, one or two distractors.
+- The 31 scenarios cover every fault type on every service it can target, at mild and severe
+  settings, with zero, one or two distractors. Three involve the database: a Postgres outage, a
+  lock held in Postgres behind an orders config change, and a decoy in which orders' own pool
+  runs dry, the alert talks about the database and Postgres is fine. All three run in the
+  simulated environment only for now (see 3.1), so a live run has 28.
 - Live scenarios run back to back, so earlier incidents stay visible in the metric window. The
   runner waits two minutes of healthy traffic after each reset, scenario order interleaves
   target services, and the metric baseline is the median of the first half of the window.
@@ -486,7 +531,9 @@ Rules and caveats:
 
 ## 6. Security and safety
 
-- Human approval is required for every write action and is enforced by graph structure.
+- Human approval is required for every write action and is enforced by graph structure. An
+  action that cannot work, such as a rollback of postgres, is refused at validation, before the
+  approval gate.
 - The model never writes PromQL, shell commands or URLs. Every tool argument is validated
   against an enum or a bounded range before the backend is called.
 - Tool outputs are truncated before they reach the model, which also bounds prompt-injection
@@ -524,7 +571,10 @@ Rules and caveats:
   - [x] LangGraph agent with validated diagnosis and interrupt-based approval gate
   - [x] CLI for interactive investigations
 - [ ] **M4: Benchmark**
-  - [x] Scenario format and 25+ scenarios (28 today, with code-only and config-change distractors)
+  - [x] Scenario format and 25+ scenarios (31 today, with code-only and config-change distractors)
+  - [x] Postgres as a root cause: health probe, server metrics and two faults in the simulated
+        backend, plus a database decoy
+  - [ ] Postgres faults and server metrics in the live stack (chaos API session, exporter)
   - [x] Runner, scorer, JSON and Markdown reports
   - [x] Deterministic CI run with the playbook model
   - [ ] First real benchmark run against a hosted model, published with model, date and commit

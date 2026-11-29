@@ -1,0 +1,24 @@
+id: orders-db-pool-exhaustion-database-alert
+title: Orders reports database failures, but its own pool is what ran dry
+description: >
+  The alert fires on orders and is about the database: requests fail with "Connection is not
+  available" and the health check reports the database as DOWN. Postgres is fine: it answers its
+  health check, no session waits on a lock and no transaction is old. Its connections are open
+  but idle, held by orders' export job, which leaks them (Hikari's leak detection names the job).
+  Blaming postgres would page the wrong team and leave the leak running. Live runs skip it for
+  now: clearing postgres takes its server metrics, which the live stack does not collect.
+alert:
+  title: Orders database errors
+  service: orders
+  details: orders is failing requests with database connection errors; its health check reports db DOWN.
+fault:
+  type: db_pool_exhaustion
+  target: orders
+expected:
+  root_cause_service: orders
+  category: resource_exhaustion
+  action: {type: restart_service, target_service: orders}
+relevant_services: [orders, postgres, storefront]
+required_evidence:
+  - {tool: query_metric, service: postgres}
+  - {tool: search_logs, service: orders}

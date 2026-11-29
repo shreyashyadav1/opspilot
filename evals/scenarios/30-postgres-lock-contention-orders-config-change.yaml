@@ -1,0 +1,28 @@
+id: postgres-lock-contention-orders-config-change
+title: A session holding a table lock in Postgres stalls orders, after an orders config change
+description: >
+  A session in the orders database took an ACCESS EXCLUSIVE lock on the orders table and sits
+  idle in its open transaction. Every statement on the table waits behind it while holding its
+  connection, so orders' pool fills up within seconds: its health check reports the database as
+  DOWN, requests time out waiting for a connection, and Hikari's leak detection names the
+  request threads, which reads like a leak in orders. postgres answers its own health check.
+  Only its server metrics show the cause: sessions waiting on a lock, and a transaction open
+  since the incident began. orders shipped a harmless config change (payments timeout 2000 ->
+  3000 ms) two minutes before the symptoms, which explains none of them.
+alert:
+  title: Checkout error rate above SLO
+  service: storefront
+  details: POST /checkout 5xx rate is above the 2% SLO; latency is elevated too.
+fault:
+  type: db_lock_contention
+  target: postgres
+distractors:
+  - {type: config_deploy, service: orders, minutes_ago: 6}
+expected:
+  root_cause_service: postgres
+  category: latency
+  action: {type: escalate, target_service: postgres}
+relevant_services: [postgres, orders, storefront]
+required_evidence:
+  - {tool: query_metric, service: postgres}
+  - {tool: search_logs, service: orders}

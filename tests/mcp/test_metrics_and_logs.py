@@ -2,6 +2,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from opspilot_mcp.catalog import SERVICES
 from opspilot_mcp.logsearch import message_shape, parse_line, search_logs
 from opspilot_mcp.metrics import METRICS, summarize_metric, summarize_series
 from opspilot_mcp.models import Series
@@ -48,11 +49,21 @@ def test_small_absolute_changes_are_flat():
     assert summarize_series(series([20.0] * 20 + [23.0] * 5), "ms")["trend"] == "flat"
 
 
-@pytest.mark.parametrize("metric", sorted(METRICS))
+@pytest.mark.parametrize("metric", sorted(m for m, d in METRICS.items() if d.promql))
 def test_every_metric_query_targets_the_service_job(metric):
     query = METRICS[metric].query("orders")
     assert 'job="orders"' in query
     assert "$job" not in query
+
+
+def test_only_database_metrics_lack_a_live_query():
+    # No Postgres exporter runs in the live stack yet, so the server metrics are simulated only.
+    assert {m for m, d in METRICS.items() if d.promql is None} == {
+        m for m, d in METRICS.items() if d.only_for == ("postgres",)
+    }
+    for metric, definition in METRICS.items():
+        if definition.only_for is not None and metric != "up":
+            assert definition.only_for in {("postgres",), ("orders",), SERVICES}, metric
 
 
 def test_parses_both_log_formats_into_one_shape():

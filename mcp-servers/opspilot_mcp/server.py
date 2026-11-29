@@ -4,12 +4,16 @@ Four read-only investigation tools and one write tool. Read tools are annotated
 `readOnlyHint=True`; `rollback_deploy` is annotated `destructiveHint=True`, and the agent only
 calls it after a human approves. Every argument is validated against an enum or a bounded range
 before a backend is called, and results are compact JSON summaries.
+
+query_metric offers only what the backend can serve: its `service` and `metric` choices and its
+description are built from the backend at startup. That is why annotations here are evaluated
+eagerly (no `from __future__ import annotations`): FastMCP reads the parameter types from the
+signature, and those types are local to build_server.
 """
 
-from __future__ import annotations
-
 import json
-from typing import Annotated, Any
+import logging
+from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -18,10 +22,10 @@ from opentelemetry import trace
 from pydantic import Field
 
 from opspilot_mcp.backends.base import TelemetryBackend
-from opspilot_mcp.catalog import SERVICES, ServiceName
+from opspilot_mcp.catalog import CATALOG, COMPONENTS, ComponentName, ServiceName
 from opspilot_mcp.logsearch import search_logs as run_log_search
-from opspilot_mcp.metrics import METRICS, MetricName, summarize_metric
-from opspilot_mcp.models import BackendError, LogLevel
+from opspilot_mcp.metrics import METRIC_NAMES, METRICS, summarize_metric
+from opspilot_mcp.models import BackendError, HealthReport, LogLevel
 from opspilot_observability.tracing import context_from_environ
 
 READ_ONLY = ToolAnnotations(
@@ -31,9 +35,10 @@ DESTRUCTIVE = ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False
 )
 WRITE_TOOLS = frozenset({"rollback_deploy"})
+log = logging.getLogger(__name__)
 
 INSTRUCTIONS = (
-    "Observability tools for the OpsPilot demo system (storefront -> orders -> postgres, "
+    "Observability tools for the OpsPilot demo system (storefront -> orders -> postgres and "
     "payments). Start broad (health, recent deploys), then narrow down with metrics and logs. "
     "rollback_deploy changes production state and must only be called after human approval."
 )
@@ -44,6 +49,46 @@ def _result(payload: dict[str, Any]) -> CallToolResult:
     text = json.dumps(payload, separators=(",", ":"), default=str)
     trace.get_current_span().set_attribute("opspilot.tool.result_size", len(text))
     return CallToolResult(content=[TextContent(type="text", text=text)], structuredContent=payload)
+
+
+# What the less obvious metrics mean, for the query_metric description; a note is included
+# only if the metric it explains is served.
+_METRIC_NOTES = {
+    "error_rate": "error_rate is the share of 5xx (0-1)",
+    "upstream_error_rate": "upstream_* cover outbound calls, per dependency",
+    "db_pool_active": "db_pool_* is orders' connection pool",
+    "pg_lock_waits": "pg_lock_waits counts sessions waiting for a lock another session holds",
+    "pg_longest_transaction_s": "pg_longest_transaction_s is the age of the oldest open "
+    "transaction, idle or running",
+}
+
+
+def _metric_description(served: dict[str, tuple[str, ...]]) -> str:
+    groups: dict[tuple[str, ...], list[str]] = {}
+    for metric in METRIC_NAMES:
+        components = tuple(c for c in COMPONENTS if metric in served[c])
+        if components:
+            groups.setdefault(components, []).append(f"{metric} ({METRICS[metric].unit})")
+    lines = [
+        "Summarize one metric for a service over the last `window_minutes`.",
+        "",
+        "Metrics by service:",
+        *(f"- {', '.join(c)}: {', '.join(m)}" for c, m in groups.items()),
+    ]
+    if unserved := [c for c in COMPONENTS if not served[c]]:
+        lines.append(
+            f"No metrics are collected for {', '.join(unserved)} here; use get_service_health."
+        )
+    offered = {m for metrics in served.values() for m in metrics}
+    notes = [note for metric, note in _METRIC_NOTES.items() if metric in offered]
+    up = "up is 1 if the service can be scraped"
+    notes.append(up + (" or the database answers" if "up" in served["postgres"] else ""))
+    lines += [
+        "; ".join(notes) + ".",
+        "Returns latest, baseline (median of the first half of the window), min, max, trend "
+        "and a few points.",
+    ]
+    return "\n".join(lines)
 
 
 def build_server(
@@ -57,6 +102,19 @@ def build_server(
     # tool call it handles is a child of that investigation's trace.
     investigation_context = context_from_environ()
 
+    async def _checked_health(service: str) -> HealthReport:
+        """One component's health; a check that breaks must not hide the others."""
+        try:
+            return await backend.health(service)
+        except Exception as exc:
+            log.warning("health check of %s failed", service, exc_info=True)
+            return HealthReport(
+                service=service,
+                status="unreachable",
+                detail=f"health check failed: {type(exc).__name__}",
+                depends_on=list(CATALOG[service].depends_on),
+            )
+
     def tool_span(tool: str, **attributes: Any) -> Any:
         return tracer.start_as_current_span(
             f"mcp.tool/{tool}",
@@ -65,38 +123,35 @@ def build_server(
         )
 
     @mcp.tool(annotations=READ_ONLY)
-    async def get_service_health(service: ServiceName | None = None) -> CallToolResult:
+    async def get_service_health(service: ComponentName | None = None) -> CallToolResult:
         """Health check results: status (healthy, unhealthy, unreachable), HTTP status,
         latency, running version, failing components and declared dependencies.
 
-        Omit `service` to check every service at once.
+        Omit `service` to check every service and the postgres database at once.
         """
         args = json.dumps({"service": service})
         with tool_span("get_service_health", **{"opspilot.tool.args": args}):
-            targets = [service] if service else list(SERVICES)
-            reports = [await backend.health(s) for s in targets]
+            targets = [service] if service else list(COMPONENTS)
+            reports = [await _checked_health(s) for s in targets]
             return _result({"services": [r.model_dump(exclude_none=True) for r in reports]})
 
-    @mcp.tool(annotations=READ_ONLY)
+    served = {component: backend.metrics_for(component) for component in COMPONENTS}
+    MetricService = Literal[tuple(c for c in COMPONENTS if served[c])]  # type: ignore[valid-type]
+    ServedMetric = Literal[  # type: ignore[valid-type]
+        tuple(m for m in METRIC_NAMES if any(m in served[c] for c in COMPONENTS))
+    ]
+
+    @mcp.tool(annotations=READ_ONLY, description=_metric_description(served))
     async def query_metric(
-        service: ServiceName,
-        metric: MetricName,
+        service: MetricService,
+        metric: ServedMetric,
         window_minutes: Annotated[int, Field(ge=5, le=60)] = 15,
     ) -> CallToolResult:
-        """Summarize one metric for a service over the last `window_minutes`.
-
-        Metrics: request_rate (req/s), error_rate (share of 5xx, 0-1), latency_p50/p95/p99
-        (ms), upstream_error_rate and upstream_latency_p95 (outbound calls, per dependency),
-        db_pool_active and db_pool_pending (orders only), memory_used_mb (MB), up (1 if
-        Prometheus can scrape it).
-        Returns latest, baseline (median of the first half of the window), min, max, trend
-        and a few points.
-        """
         args = {"service": service, "metric": metric, "window_minutes": window_minutes}
         with tool_span("query_metric", **{"opspilot.tool.args": json.dumps(args)}):
-            definition = METRICS[metric]
-            if definition.only_for and service not in definition.only_for:
-                raise ToolError(f"{metric} is only available for: {', '.join(definition.only_for)}")
+            if metric not in served[service]:
+                where = ", ".join(c for c in COMPONENTS if metric in served[c])
+                raise ToolError(f"{metric} is only available for: {where}")
             try:
                 series = await backend.metric_series(service, metric, window_minutes)
             except BackendError as exc:
@@ -112,7 +167,8 @@ def build_server(
         trace_id: Annotated[str | None, Field(pattern="^[0-9a-f]{32}$")] = None,
         limit: Annotated[int, Field(ge=1, le=25)] = 8,
     ) -> CallToolResult:
-        """Search a service's structured logs.
+        """Search a service's structured logs. postgres has no logs here: its errors show up
+        in the logs of orders, its only client.
 
         `query` is a case-insensitive substring matched against message, error type and stack
         trace. `level` is a minimum level (WARN includes ERROR). `trace_id` follows one request

@@ -3,7 +3,7 @@
 import pytest
 from pydantic import ValidationError
 
-from opspilot_mcp.backends.simulated import Distractor, SimulatedBackend
+from opspilot_mcp.backends.simulated import Distractor, FaultSpec, SimulatedBackend
 from opspilot_mcp.logsearch import search_logs
 from opspilot_mcp.metrics import summarize_metric
 
@@ -44,6 +44,64 @@ async def test_pool_exhaustion_signature(simulate):
     assert await latest(backend, "orders", "db_pool_active") == 5
     assert await latest(backend, "orders", "db_pool_pending") > 0
     assert "Connection is not available" in await error_messages(backend, "orders")
+    # The database itself is fine: the leaked connections are open but idle.
+    assert (await backend.health("postgres")).status == "healthy"
+    assert await latest(backend, "postgres", "pg_lock_waits") == 0
+    assert await latest(backend, "postgres", "pg_longest_transaction_s") < 1
+
+
+async def test_postgres_outage_looks_like_a_pool_problem_from_orders_only(simulate):
+    backend = simulate("postgres_outage", "postgres")
+    postgres = await backend.health("postgres")
+    assert postgres.status == "unreachable"
+    assert await latest(backend, "postgres", "up") == 0
+    assert await latest(backend, "postgres", "pg_connections") is None
+    orders = await backend.health("orders")
+    assert orders.status == "unhealthy"
+    assert orders.failing_components == ["db"]
+    # Threads wait for a connection, but the pool is empty rather than full.
+    assert await latest(backend, "orders", "db_pool_active") == 0
+    assert await latest(backend, "orders", "db_pool_pending") > 0
+    errors = await error_messages(backend, "orders")
+    assert "Connection refused" in errors
+    assert "Connection is not available" not in errors
+    warnings = search_logs(await backend.log_entries("orders", 15), level="WARN")
+    assert any("Failed to validate connection" in m["example"] for m in warnings["top_messages"])
+
+
+async def test_lock_contention_shows_only_in_the_database_metrics(simulate):
+    backend = simulate("db_lock_contention", "postgres")
+    assert (await backend.health("postgres")).status == "healthy"
+    assert await latest(backend, "postgres", "up") == 1
+    assert await latest(backend, "postgres", "pg_lock_waits") == 5
+    # The blocking transaction has been open since the incident began (4 minutes ago).
+    assert await latest(backend, "postgres", "pg_longest_transaction_s") > 200
+    # From orders it reads like its own pool ran dry, leak warnings included.
+    orders = await backend.health("orders")
+    assert orders.failing_components == ["db"]
+    assert await latest(backend, "orders", "db_pool_active") == 5
+    assert "Connection is not available" in await error_messages(backend, "orders")
+    # Leak detection names request threads stuck in the insert, not the export job.
+    leaks = [e for e in await backend.log_entries("orders", 15) if "leak detection" in e.message]
+    assert len(leaks) == 5
+    for entry in leaks:
+        assert "http-nio-8080-exec" in entry.message
+        assert entry.stack_trace is not None
+        assert "OrderService.create" in entry.stack_trace
+        assert "OrderExportJob" not in entry.stack_trace
+
+
+@pytest.mark.parametrize(
+    ("fault_type", "target"),
+    [
+        ("postgres_outage", "orders"),
+        ("db_lock_contention", "orders"),
+        ("latency_spike", "postgres"),
+    ],
+)
+def test_database_faults_target_only_the_database(fault_type, target):
+    with pytest.raises(ValidationError, match="cannot target"):
+        FaultSpec(type=fault_type, target=target)
 
 
 async def test_memory_leak_grows_memory_then_fails_every_request(simulate):

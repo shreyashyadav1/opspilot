@@ -19,11 +19,19 @@ from opspilot_agent.runner import approve_all, reject_all
 from opspilot_evals.environments import LiveEnvironment, SimulatedEnvironment
 from opspilot_evals.report import write_report
 from opspilot_evals.runner import default_out_dir, run_benchmark
-from opspilot_evals.scenario import load_scenarios
+from opspilot_evals.scenario import Scenario, live_gaps, load_scenarios
 from opspilot_evals.scoring import load_pricing
 from opspilot_observability.tracing import configure
 
 EVALS_DIR = Path(__file__).resolve().parent.parent
+
+
+def select_for(env: str, scenarios: list[Scenario]) -> tuple[list[Scenario], dict[str, str]]:
+    """The scenarios that can run in `env`, and why each of the others cannot."""
+    if env != "live":
+        return scenarios, {}
+    skipped = {s.id: "; ".join(gaps) for s in scenarios if (gaps := live_gaps(s))}
+    return [s for s in scenarios if s.id not in skipped], skipped
 
 
 async def _main(args: argparse.Namespace) -> int:
@@ -33,6 +41,12 @@ async def _main(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     scenarios = load_scenarios(args.scenarios, args.only.split(",") if args.only else None)
+    scenarios, skipped = select_for(args.env, scenarios)
+    for scenario_id, reason in skipped.items():
+        print(f"Skipping {scenario_id}: {reason}", file=sys.stderr)
+    if not scenarios:
+        print(f"error: no scenario can run in the {args.env} environment", file=sys.stderr)
+        return 2
     pricing = load_pricing(args.pricing).get(args.model)
     approval = approve_all if args.approval == "approve" else reject_all
 
@@ -56,6 +70,7 @@ async def _main(args: argparse.Namespace) -> int:
                 config=AgentConfig(max_turns=args.max_turns),
                 start_retries=args.start_retries,
                 retry_delay_s=args.retry_delay_seconds,
+                skipped=skipped,
             )
         finally:
             if isinstance(environment, LiveEnvironment):
@@ -77,7 +92,7 @@ async def _main(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> None:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="opspilot-eval", description="OpsPilot benchmark")
     parser.add_argument("--env", choices=["simulated", "live"], default="simulated")
     parser.add_argument("--model", default="fake:playbook", help="provider:model")
@@ -100,7 +115,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--fail-under", type=float, default=None, help="min root-cause accuracy")
     parser.add_argument("-v", "--verbose", action="store_true")
-    args = parser.parse_args(argv)
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
     logging.basicConfig(
         level=logging.INFO if args.verbose else logging.WARNING,
         format="%(asctime)s %(levelname)s %(message)s",

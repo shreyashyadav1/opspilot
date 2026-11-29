@@ -1,7 +1,10 @@
 """Named metrics, their PromQL, and the compact summaries the model sees.
 
 The model chooses a metric by name; the server owns the PromQL. Every service exposes the same
-Micrometer-style metric names, so one template per metric covers them all.
+Micrometer-style metric names, so one template per metric covers them all. The database has its
+own server metrics (connections, lock waits, transaction age); the live stack does not collect
+them yet (it runs no Postgres exporter), so they have no PromQL and only the simulated backend
+serves them.
 """
 
 from __future__ import annotations
@@ -11,6 +14,7 @@ import statistics
 from dataclasses import dataclass
 from typing import Any, Literal, get_args
 
+from opspilot_mcp.catalog import SERVICES
 from opspilot_mcp.models import Series
 
 MetricName = Literal[
@@ -24,6 +28,9 @@ MetricName = Literal[
     "db_pool_active",
     "db_pool_pending",
     "memory_used_mb",
+    "pg_connections",
+    "pg_lock_waits",
+    "pg_longest_transaction_s",
     "up",
 ]
 METRIC_NAMES: tuple[str, ...] = get_args(MetricName)
@@ -35,10 +42,14 @@ _BUSINESS = 'uri!~"/actuator.*|/admin.*"'
 class MetricDefinition:
     unit: str
     description: str
-    promql: str
+    # None: no live source yet (the simulated backend still serves the metric).
+    promql: str | None
+    # Components the metric exists for; None means every component.
     only_for: tuple[str, ...] | None = None
 
     def query(self, service: str) -> str:
+        if self.promql is None:
+            raise ValueError("this metric has no PromQL")
         return self.promql.replace("$job", service)
 
 
@@ -54,6 +65,7 @@ METRICS: dict[str, MetricDefinition] = {
         "req/s",
         "Business requests handled per second.",
         f'sum(rate(http_server_requests_seconds_count{{job="$job",{_BUSINESS}}}[1m]))',
+        only_for=SERVICES,
     ),
     "error_rate": MetricDefinition(
         "ratio",
@@ -62,10 +74,17 @@ METRICS: dict[str, MetricDefinition] = {
         f'(sum(rate(http_server_requests_seconds_count{{job="$job",{_BUSINESS},status=~"5.."}}'
         f"[1m])) or vector(0)) / sum(rate(http_server_requests_seconds_count"
         f'{{job="$job",{_BUSINESS}}}[1m]))',
+        only_for=SERVICES,
     ),
-    "latency_p50": MetricDefinition("ms", "Median request latency.", _quantile(0.5)),
-    "latency_p95": MetricDefinition("ms", "95th percentile request latency.", _quantile(0.95)),
-    "latency_p99": MetricDefinition("ms", "99th percentile request latency.", _quantile(0.99)),
+    "latency_p50": MetricDefinition(
+        "ms", "Median request latency.", _quantile(0.5), only_for=SERVICES
+    ),
+    "latency_p95": MetricDefinition(
+        "ms", "95th percentile request latency.", _quantile(0.95), only_for=SERVICES
+    ),
+    "latency_p99": MetricDefinition(
+        "ms", "99th percentile request latency.", _quantile(0.99), only_for=SERVICES
+    ),
     "upstream_error_rate": MetricDefinition(
         "ratio",
         "Share of this service's outbound calls that failed (5xx or no response), per dependency.",
@@ -73,12 +92,14 @@ METRICS: dict[str, MetricDefinition] = {
         'outcome=~"SERVER_ERROR|UNKNOWN"}[1m])) or sum by (client_name) '
         '(rate(http_client_requests_seconds_count{job="$job"}[1m])) * 0) / sum by (client_name) '
         '(rate(http_client_requests_seconds_count{job="$job"}[1m]))',
+        only_for=SERVICES,
     ),
     "upstream_latency_p95": MetricDefinition(
         "ms",
         "95th percentile latency of this service's outbound calls, per dependency.",
         "histogram_quantile(0.95, sum by (le, client_name) "
         '(rate(http_client_requests_seconds_bucket{job="$job"}[1m]))) * 1000',
+        only_for=SERVICES,
     ),
     "db_pool_active": MetricDefinition(
         "connections",
@@ -99,13 +120,43 @@ METRICS: dict[str, MetricDefinition] = {
         # metrics for orders.
         '(max(process_resident_memory_bytes{job="$job"}) or '
         'sum(jvm_memory_used_bytes{job="$job",area="heap"})) / 1048576',
+        only_for=SERVICES,
+    ),
+    "pg_connections": MetricDefinition(
+        "connections",
+        "Open connections to the orders database, from every client.",
+        None,
+        only_for=("postgres",),
+    ),
+    "pg_lock_waits": MetricDefinition(
+        "sessions",
+        "Sessions whose statement is waiting for a lock that another session holds.",
+        None,
+        only_for=("postgres",),
+    ),
+    "pg_longest_transaction_s": MetricDefinition(
+        "s",
+        "Age of the oldest open transaction, idle or running.",
+        None,
+        only_for=("postgres",),
     ),
     "up": MetricDefinition(
         "bool",
-        "1 if Prometheus could scrape the service, 0 if the scrape failed.",
+        "1 if Prometheus could scrape the service (for postgres: if the database answers), "
+        "0 if not.",
         'up{job="$job"}',
     ),
 }
+
+
+def defined_for(component: str) -> tuple[str, ...]:
+    """The metrics that exist for a component; a backend may serve fewer (see metrics_for)."""
+    return tuple(
+        name
+        for name in METRIC_NAMES
+        if METRICS[name].only_for is None or component in METRICS[name].only_for
+    )
+
 
 MAX_POINTS = 10
 

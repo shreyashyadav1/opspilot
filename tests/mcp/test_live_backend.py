@@ -1,13 +1,15 @@
 """LiveBackend against stubbed HTTP endpoints and a stub docker CLI (no stack needed)."""
 
+import asyncio
 import json
 import stat
+import struct
 
 import httpx
 import pytest
 
 from opspilot_mcp.backends.live import LiveBackend, LiveSettings
-from opspilot_mcp.models import BackendError
+from opspilot_mcp.models import BackendError, HealthReport
 
 SPRING_DOWN = {
     "status": "DOWN",
@@ -174,8 +176,11 @@ async def test_unknown_services_never_reach_a_log_backend():
     def loki(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no request expected")
 
-    with pytest.raises(BackendError, match="unknown service"):
+    with pytest.raises(BackendError, match="no logs for"):
         await _loki_backend(loki).log_entries('x"} or {job=~".+', 15)
+    # The database is in the catalog but has no logs here; it never reaches Loki either.
+    with pytest.raises(BackendError, match="no logs for"):
+        await _loki_backend(loki).log_entries("postgres", 15)
 
 
 @pytest.mark.parametrize(
@@ -205,3 +210,86 @@ def test_log_backend_settings_from_env(monkeypatch):
     )
     monkeypatch.delenv("OPSPILOT_LOG_BACKEND")
     assert LiveSettings.from_env().log_backend == "docker"
+
+
+def _error(code: str, message: str) -> bytes:
+    fields = f"SFATAL\0C{code}\0M{message}\0\0".encode()
+    return b"E" + struct.pack("!i", len(fields) + 4) + fields
+
+
+async def _probe(reply: bytes | None, address: str | None = None) -> tuple[HealthReport, bytes]:
+    """A fake server that answers the startup message with `reply`, or is not listening."""
+    received = bytearray()
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        (length,) = struct.unpack("!i", await reader.readexactly(4))
+        received.extend(await reader.readexactly(length - 4))
+        writer.write(reply or b"")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    if reply is None:
+        server.close()
+        await server.wait_closed()
+    async with server:
+        settings = LiveSettings(postgres_address=address or f"127.0.0.1:{port}")
+        backend = LiveBackend(settings, client=httpx.AsyncClient())
+        report = await backend.health("postgres")
+        await backend.aclose()
+    return report, bytes(received)
+
+
+@pytest.mark.parametrize(
+    ("reply", "status", "detail"),
+    [
+        # An authentication request: the server is up and takes logins.
+        (b"R" + struct.pack("!ii", 8, 3), "healthy", None),
+        # An error about the probe's login itself still means the server is up.
+        (_error("28000", 'role "opspilot_probe" does not exist'), "healthy", None),
+        (_error("57P03", "the database system is starting up"), "unhealthy", "starting up"),
+        (_error("57P03", "the database system is in recovery mode"), "unhealthy", "recovery"),
+        (_error("53300", "sorry, too many clients already"), "unhealthy", "too many clients"),
+        (b"X", "unhealthy", "unexpected answer"),
+        (b"", "unhealthy", "closed the connection"),
+        (None, "unreachable", "connection failed"),
+    ],
+)
+async def test_postgres_health_asks_the_server_whether_it_accepts_sessions(reply, status, detail):
+    report, received = await _probe(reply)
+    assert report.status == status
+    if detail is None:
+        assert report.detail is None
+    else:
+        assert detail in report.detail
+    if reply is not None:
+        # A protocol 3.0 startup message for a user that is not a real login; no password.
+        assert received.startswith(struct.pack("!i", 196608))
+        assert b"user\0opspilot_probe\0" in received
+
+
+async def test_postgres_health_reports_a_host_it_cannot_resolve_as_unreachable():
+    report, _ = await _probe(None, address=f"{'a' * 70}.example:5432")
+    assert report.status == "unreachable"
+    assert report.detail == "connection failed: UnicodeEncodeError"
+
+
+@pytest.mark.parametrize(
+    ("address", "endpoint"),
+    [("postgres:5432", ("postgres", 5432)), ("[::1]:5440", ("::1", 5440))],
+)
+def test_postgres_address_parsing(address, endpoint):
+    assert LiveSettings(postgres_address=address).postgres_endpoint == endpoint
+
+
+async def test_postgres_metrics_say_they_are_not_collected_instead_of_no_data(backend):
+    for metric in ("pg_lock_waits", "up"):
+        with pytest.raises(BackendError, match="not collected in this stack"):
+            await backend.metric_series("postgres", metric, 15)
+
+
+@pytest.mark.parametrize("address", ["postgres", ":5432", "postgres:0", "postgres:70000", "[::1]"])
+def test_postgres_address_is_validated_at_startup(address):
+    with pytest.raises(ValueError, match="host:port"):
+        LiveSettings(postgres_address=address)

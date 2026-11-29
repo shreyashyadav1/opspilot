@@ -3,31 +3,54 @@
 - metrics: Prometheus HTTP API (range queries)
 - logs: container stdout via the Docker CLI (services log JSON lines to stdout only), or a
   Loki log backend, so the process that runs the agent's tools needs no Docker socket
-- health: each service's health endpoint
+- health: each service's health endpoint; for postgres, a protocol-level probe that opens a
+  session and reads the server's first answer, without a password (see probe_postgres)
 - deploys and rollbacks: the control plane's deploy API (never its chaos API)
+
+Postgres server metrics (connections, lock waits, transaction age) are not collected here yet:
+the stack runs no Postgres exporter, so those queries fail with a message that says so instead of
+reading as "no data".
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import re
+import struct
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from opentelemetry import trace
 from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 
-from opspilot_mcp.catalog import CATALOG
+from opspilot_mcp.catalog import CATALOG, SERVICES
 from opspilot_mcp.logsearch import parse_line
-from opspilot_mcp.metrics import METRICS
+from opspilot_mcp.metrics import METRICS, defined_for
 from opspilot_mcp.models import BackendError, DeployEvent, HealthReport, LogEntry, Series
 
 LOG_BACKENDS = frozenset({"docker", "loki"})
 _LABEL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# SQLSTATEs with which a running server refuses new sessions: 57P03 cannot_connect_now
+# (starting up, shutting down, crash recovery) and 53300 too_many_connections.
+_PG_REJECTING = frozenset({"57P03", "53300"})
+_PG_PROBE_USER = "opspilot_probe"
+_NO_DB_METRICS = (
+    "Postgres server metrics are not collected in this stack (it runs no Postgres exporter). "
+    "Use get_service_health for postgres, and orders' db_pool_* metrics and logs."
+)
+
+
+def served_metrics(component: str) -> tuple[str, ...]:
+    """What the live stack can answer: the services' metrics with PromQL. Nothing for postgres:
+    the stack runs no Postgres exporter, so it has no server metrics, not even `up`."""
+    if component not in SERVICES:
+        return ()
+    return tuple(name for name in defined_for(component) if METRICS[name].promql)
 
 
 def _parse_urls(raw: str) -> dict[str, str]:
@@ -45,6 +68,8 @@ class LiveSettings:
             "payments": "http://localhost:8103",
         }
     )
+    # host:port of the orders database, for the health probe.
+    postgres_address: str = "localhost:5440"
     container_prefix: str = "opspilot-"
     docker_bin: str = "docker"
     health_timeout_s: float = 3.0
@@ -65,6 +90,20 @@ class LiveSettings:
             raise ValueError(f"invalid Loki label name {self.loki_service_label!r}")
         if not 1 <= self.loki_limit <= 50_000:
             raise ValueError("loki_limit must be between 1 and 50000")
+        self.postgres_endpoint  # noqa: B018 - validates the address at startup
+
+    @property
+    def postgres_endpoint(self) -> tuple[str, int]:
+        """(host, port) of postgres_address; an IPv6 host may be written in brackets."""
+        host, _, port = self.postgres_address.rpartition(":")
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+        if not host or not port.isdigit() or not 1 <= int(port) <= 65535:
+            raise ValueError(
+                f"invalid Postgres address {self.postgres_address!r}; use host:port with a port "
+                "from 1 to 65535"
+            )
+        return host, int(port)
 
     @classmethod
     def from_env(cls) -> LiveSettings:
@@ -74,6 +113,7 @@ class LiveSettings:
             prometheus_url=os.getenv("OPSPILOT_PROMETHEUS_URL", defaults.prometheus_url),
             control_plane_url=os.getenv("OPSPILOT_CONTROL_PLANE_URL", defaults.control_plane_url),
             service_urls=_parse_urls(urls) if urls else defaults.service_urls,
+            postgres_address=os.getenv("OPSPILOT_POSTGRES_ADDRESS", defaults.postgres_address),
             container_prefix=os.getenv("OPSPILOT_CONTAINER_PREFIX", defaults.container_prefix),
             docker_bin=os.getenv("OPSPILOT_DOCKER_BIN", defaults.docker_bin),
             log_backend=os.getenv("OPSPILOT_LOG_BACKEND", defaults.log_backend).strip().lower(),
@@ -84,6 +124,68 @@ class LiveSettings:
             loki_tenant=os.getenv("OPSPILOT_LOKI_TENANT") or None,
             loki_limit=int(os.getenv("OPSPILOT_LOKI_LIMIT", str(defaults.loki_limit))),
         )
+
+
+def _startup_message(user: str, database: str) -> bytes:
+    """A protocol 3.0 StartupMessage."""
+    params = {"user": user, "database": database, "application_name": "opspilot-health"}
+    body = struct.pack("!i", 196608) + b"".join(
+        key.encode() + b"\0" + value.encode() + b"\0" for key, value in params.items()
+    )
+    body += b"\0"
+    return struct.pack("!i", len(body) + 4) + body
+
+
+async def probe_postgres(
+    host: str, port: int, timeout_s: float
+) -> tuple[Literal["healthy", "unhealthy", "unreachable"], str | None]:
+    """Whether Postgres accepts new sessions, the way pg_isready decides it.
+
+    Opens a session as a user that is not a real login and reads the server's first answer,
+    then hangs up; no password is sent. An authentication request, or any error about the login
+    itself, means the server is up and accepting sessions. SQLSTATE 57P03 (starting up, shutting
+    down, recovering) means it is up but rejecting them; so does 53300 (too many connections),
+    which pg_isready would count as up. With password authentication the server logs nothing
+    for this; with trust authentication it logs a failed login for the probe user.
+    """
+    try:
+        async with asyncio.timeout(timeout_s):
+            reader, writer = await asyncio.open_connection(host, port)
+            try:
+                writer.write(_startup_message(_PG_PROBE_USER, "postgres"))
+                await writer.drain()
+                kind = await reader.readexactly(1)
+                if kind != b"E":
+                    accepting = kind == b"R"  # an authentication request
+                    detail = None if accepting else "unexpected answer to a startup message"
+                    return ("healthy" if accepting else "unhealthy"), detail
+                (length,) = struct.unpack("!i", await reader.readexactly(4))
+                if not 4 < length <= 8192:
+                    return "unhealthy", "unexpected answer to a startup message"
+                fields = _error_fields(await reader.readexactly(length - 4))
+            finally:
+                writer.close()
+                with contextlib.suppress(OSError):
+                    await writer.wait_closed()
+    except TimeoutError:
+        return "unreachable", f"health check timed out after {timeout_s:.0f}s"
+    except asyncio.IncompleteReadError:
+        return "unhealthy", "the server closed the connection without answering"
+    except (OSError, ValueError, OverflowError) as exc:
+        return "unreachable", f"connection failed: {type(exc).__name__}"
+    code = fields.get("C", "")
+    if code in _PG_REJECTING:
+        return "unhealthy", f"rejecting connections: {fields.get('M', 'no message')} ({code})"
+    return "healthy", None
+
+
+def _error_fields(payload: bytes) -> dict[str, str]:
+    """ErrorResponse fields: a one-byte code, then a NUL-terminated string, until a NUL."""
+    fields = {}
+    for part in payload.split(b"\0"):
+        if part:
+            fields[chr(part[0])] = part[1:].decode("utf-8", errors="replace")
+    return fields
 
 
 def _health_details(service: str, body: Any) -> tuple[str | None, list[str], str | None]:
@@ -125,8 +227,23 @@ class LiveBackend:
     async def aclose(self) -> None:
         await self._client.aclose()
 
+    async def _postgres_health(self) -> HealthReport:
+        host, port = self.settings.postgres_endpoint
+        started = time.perf_counter()
+        status, detail = await probe_postgres(host, port, self.settings.health_timeout_s)
+        latency_ms = round((time.perf_counter() - started) * 1000, 1)
+        return HealthReport(
+            service="postgres",
+            status=status,
+            latency_ms=None if status == "unreachable" else latency_ms,
+            detail=detail,
+            depends_on=list(CATALOG["postgres"].depends_on),
+        )
+
     async def health(self, service: str) -> HealthReport:
         info = CATALOG[service]
+        if info.health_path is None:
+            return await self._postgres_health()
         url = self.settings.service_urls[service] + info.health_path
         started = time.perf_counter()
         try:
@@ -163,7 +280,12 @@ class LiveBackend:
             depends_on=list(info.depends_on),
         )
 
+    def metrics_for(self, component: str) -> tuple[str, ...]:
+        return served_metrics(component)
+
     async def metric_series(self, service: str, metric: str, window_minutes: int) -> list[Series]:
+        if metric not in served_metrics(service):
+            raise BackendError(_NO_DB_METRICS if service == "postgres" else f"no {metric} here")
         end = datetime.now(UTC)
         start = end - timedelta(minutes=window_minutes)
         step = max(15, window_minutes * 60 // 30)
@@ -200,8 +322,8 @@ class LiveBackend:
         return result
 
     async def log_entries(self, service: str, since_minutes: int) -> list[LogEntry]:
-        if service not in CATALOG:
-            raise BackendError(f"unknown service {service!r}")
+        if service not in SERVICES:
+            raise BackendError(f"no logs for {service!r}")
         if self.settings.log_backend == "loki":
             return await self._loki_log_entries(service, since_minutes)
         return await self._docker_log_entries(service, since_minutes)
