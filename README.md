@@ -59,7 +59,7 @@ flowchart LR
 | Agent | [`agent/`](agent/opspilot_agent) | LangGraph graph with a bounded investigation loop, a Pydantic-validated `Diagnosis`, and an `interrupt()`-based approval gate |
 | Benchmark | [`evals/`](evals) | 31 YAML scenarios (two with Postgres as the root cause and one database decoy, all three simulated only), runner, scorer, JSON and Markdown reports |
 | Agent API | [`api/`](api/opspilot_api) | FastAPI. Runs investigations in the background, streams them over Server-Sent Events, keeps pending approvals in a LangGraph SQLite checkpoint across restarts |
-| Dashboard | [`ui/`](ui) | Next.js App Router and TypeScript. Incident list, investigation timeline with the approval gate, approve and reject, demo fault injection, benchmark browser |
+| Dashboard | [`ui/`](ui) | Next.js App Router and TypeScript. Incident list, investigation timeline with the approval gate, approve and reject, demo fault injection, benchmark browser, keyboard shortcuts that only navigate (press `?`) |
 
 The full design, including the evaluation methodology, is in [docs/DESIGN.md](docs/DESIGN.md).
 
