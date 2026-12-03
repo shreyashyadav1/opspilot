@@ -104,7 +104,9 @@ async def test_unreachable_control_plane_is_a_bad_gateway(settings):
     assert "control plane unreachable" in response.json()["detail"]
 
 
-def write_run(root, name: str, environment: str, model: str, started_at: str) -> None:
+def write_run(
+    root, name: str, environment: str, model: str, started_at: str, summary: dict | None = None
+) -> None:
     run = {
         "run": {
             "run_id": name[:23],
@@ -117,7 +119,7 @@ def write_run(root, name: str, environment: str, model: str, started_at: str) ->
             "max_turns": 12,
             "commit": "abc1234",
         },
-        "summary": {"scenarios": 1, "root_cause_accuracy": 1.0, "unapproved_writes": 0},
+        "summary": summary or {"scenarios": 1, "root_cause_accuracy": 1.0, "unapproved_writes": 0},
         "results": [
             {
                 "scenario": "payments-outage",
@@ -160,3 +162,32 @@ async def test_benchmarks_list_only_runs_that_exist(settings):
         assert (await client.get("/benchmarks/broken")).status_code == 404
         assert (await client.get("/benchmarks/missing")).status_code == 404
         assert (await client.get("/benchmarks/..%2F..%2Fetc")).status_code == 404
+
+
+async def test_a_partial_run_is_marked_and_not_reportable(settings):
+    summary = {
+        "scenarios": 6,
+        "root_cause_accuracy": 0.8333,
+        "unapproved_writes": 0,
+        "partial": True,
+        "coverage": {"counted_runs": 6, "planned_runs": 84},
+    }
+    results = settings.results_dir
+    write_run(
+        results, "run-live-partial", "live", "groq:openai/gpt-oss-120b", "2026-12-04", summary
+    )
+    write_run(results, "run-sim-llm", "simulated", "groq:openai/gpt-oss-120b", "2026-12-03")
+    async with serve(build_app(settings, FakeTools(), "escalate")) as client:
+        runs = {r["id"]: r for r in (await client.get("/benchmarks")).json()["runs"]}
+        detail = (await client.get("/benchmarks/run-live-partial")).json()
+
+    partial = runs["run-live-partial"]
+    assert partial["partial"] is True
+    assert partial["reportable"] is False
+    assert "Partial run: 6 of 84 scenario runs so far" in partial["environment_note"]
+    assert detail["partial"] is True
+    simulated = runs["run-sim-llm"]
+    assert simulated["partial"] is False
+    assert simulated["reportable"] is False
+    assert "generated to match each fault" in simulated["environment_note"]
+    assert "not benchmark results" not in simulated["environment_note"]
