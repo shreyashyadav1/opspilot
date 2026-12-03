@@ -1,8 +1,8 @@
 package dev.opspilot.orders.web;
 
 import dev.opspilot.orders.runtime.RuntimeSettings;
-import org.springframework.boot.actuate.health.Health;
-import org.springframework.boot.actuate.health.HealthIndicator;
+import org.springframework.boot.health.contributor.Health;
+import org.springframework.boot.health.contributor.HealthIndicator;
 import org.springframework.stereotype.Component;
 
 /** Adds the running version to /actuator/health so health checks report what is deployed. */
