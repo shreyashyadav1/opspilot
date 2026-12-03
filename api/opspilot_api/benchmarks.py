@@ -1,8 +1,10 @@
 """Read benchmark runs written by `opspilot-eval` (one directory per run with results.json).
 
 Only runs that exist on disk are listed; nothing is computed or filled in here. Every run is
-labelled with what it measures: runs in the simulated environment check the harness, and the
-playbook model is a rule-based baseline, not an LLM.
+labelled with what it measures: the playbook in the simulated environment checks the harness, a
+real model there is measured on generated telemetry, and the playbook model is a rule-based
+baseline, not an LLM. A run that is not finished yet (a staged run spread over several days) is
+marked partial and is not reportable until it is complete.
 """
 
 from __future__ import annotations
@@ -27,6 +29,10 @@ ENVIRONMENTS = {
     ),
     "live": "Live demo stack with real fault injection.",
 }
+SIMULATED_LLM = (
+    "Simulated telemetry. The model investigated metrics, logs and deploys generated to match "
+    "each fault, not a running system."
+)
 
 
 class RunMeta(BaseModel):
@@ -53,6 +59,7 @@ class BenchmarkRun(BaseModel):
     model: ModelInfo
     environment_note: str
     reportable: bool
+    partial: bool = False
     summary: dict[str, Any]
 
 
@@ -70,13 +77,27 @@ def _load(path: Path) -> RunFile | None:
 
 def _describe(run_dir: str, data: RunFile) -> dict[str, Any]:
     environment = data.run.environment
+    model = describe_model(data.run.model)
+    note = ENVIRONMENTS.get(environment, environment)
+    if environment == "simulated" and model.kind == "llm":
+        note = SIMULATED_LLM
+    partial = bool(data.summary.get("partial"))
+    if partial:
+        coverage = data.summary.get("coverage") or {}
+        note += (
+            f" Partial run: {coverage.get('counted_runs', '?')} of "
+            f"{coverage.get('planned_runs', '?')} scenario runs so far, so every number here "
+            "will still change."
+        )
     return {
         "id": run_dir,
         "run": data.run,
-        "model": describe_model(data.run.model),
-        "environment_note": ENVIRONMENTS.get(environment, environment),
-        # Only live runs with a real model measure the agent; see docs/DESIGN.md section 5.
-        "reportable": environment == "live" and describe_model(data.run.model).kind == "llm",
+        "model": model,
+        "environment_note": note,
+        # Only complete live runs with a real model measure the agent; see docs/DESIGN.md
+        # section 5.
+        "reportable": environment == "live" and model.kind == "llm" and not partial,
+        "partial": partial,
         "summary": data.summary,
     }
 

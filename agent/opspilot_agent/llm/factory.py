@@ -6,6 +6,10 @@ read from the environment (and `.env`); they are never logged or passed to tool 
 Requests to gateways we run ourselves (`switchyard`, `custom`) carry the W3C `traceparent` of the
 current span, so the gateway's spans join the investigation's trace. Hosted providers never get
 it: trace ids stay inside our own systems.
+
+With `time_requests=True` (the benchmark), every HTTP attempt is timed, so the time the OpenAI
+client spends backing off after a 429 can be reported apart from model latency (see
+`opspilot_agent.llm.http_timing`, which also describes how that client retries).
 """
 
 from __future__ import annotations
@@ -18,6 +22,8 @@ from dotenv import load_dotenv
 from langchain_core.language_models import BaseChatModel
 from opentelemetry.propagate import inject
 from pydantic import SecretStr
+
+from opspilot_agent.llm.http_timing import timed_http_client
 
 # Groq shut down llama-3.3-70b-versatile for free and developer tiers on 2026-08-16;
 # gpt-oss-120b is its recommended replacement (https://console.groq.com/docs/deprecations).
@@ -70,16 +76,31 @@ async def _ainject_trace_context(request: httpx.Request) -> None:
     inject(request.headers)
 
 
-def _tracing_http_clients() -> dict[str, httpx.Client | httpx.AsyncClient]:
+def _tracing_http_clients(*, timed: bool) -> dict[str, httpx.Client | httpx.AsyncClient]:
     """httpx clients that add the current span's trace context to every request. The OpenAI
     client still sets the timeout on each request, so only the hooks differ from its defaults."""
+    hooks = {"request": [_ainject_trace_context]}
     return {
         "http_client": httpx.Client(event_hooks={"request": [_inject_trace_context]}),
-        "http_async_client": httpx.AsyncClient(event_hooks={"request": [_ainject_trace_context]}),
+        "http_async_client": (
+            timed_http_client(event_hooks=hooks) if timed else httpx.AsyncClient(event_hooks=hooks)
+        ),
     }
 
 
-def build_model(spec: str | None = None, *, temperature: float = 0.0) -> BaseChatModel:
+def _http_clients(
+    provider: Provider, *, timed: bool
+) -> dict[str, httpx.Client | httpx.AsyncClient]:
+    if provider.propagate_trace:
+        return _tracing_http_clients(timed=timed)
+    # Otherwise the OpenAI client's own defaults, unless the requests are to be timed. Only the
+    # async client is replaced: the agent calls the model with ainvoke.
+    return {"http_async_client": timed_http_client()} if timed else {}
+
+
+def build_model(
+    spec: str | None = None, *, temperature: float = 0.0, time_requests: bool = False
+) -> BaseChatModel:
     spec = spec or os.getenv("OPSPILOT_MODEL") or DEFAULT_MODEL
     provider_name, _, model_name = spec.partition(":")
     if not model_name:
@@ -117,5 +138,5 @@ def build_model(spec: str | None = None, *, temperature: float = 0.0) -> BaseCha
         max_tokens=DEFAULT_MAX_TOKENS,
         max_retries=6,
         timeout=90,
-        **(_tracing_http_clients() if provider.propagate_trace else {}),
+        **_http_clients(provider, timed=time_requests),
     )

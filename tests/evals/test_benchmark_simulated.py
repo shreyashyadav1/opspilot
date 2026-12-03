@@ -50,7 +50,7 @@ async def test_simulated_benchmark_end_to_end(tmp_path):
 
 async def test_simulated_benchmark_is_deterministic(tmp_path):
     first, second = await run_once(tmp_path / "a"), await run_once(tmp_path / "b")
-    strip = ("time_to_diagnosis_s",)
+    strip = ("time_to_diagnosis_s", "net_time_to_diagnosis_s", "tool_time_s")  # wall clock
     scores = [
         [{k: v for k, v in r["score"].items() if k not in strip} for r in run["results"]]
         for run in (first, second)
