@@ -27,7 +27,7 @@ playbook model (`fake:playbook`), so no LLM was called.*
 flowchart LR
     subgraph demo["demo-system (docker compose)"]
         LG[loadgen] --> SF["storefront<br/>FastAPI"]
-        SF --> OR["orders<br/>Spring Boot 3 / Java 21"]
+        SF --> OR["orders<br/>Spring Boot 4 / Java 21"]
         OR --> PG[("Postgres")]
         OR --> PAY["payments<br/>FastAPI"]
         CP["control-plane<br/>deploys + chaos API"] -.-> SF & OR & PAY
@@ -54,12 +54,12 @@ flowchart LR
 
 | Component | Path | Highlights |
 | --- | --- | --- |
-| Demo system | [`demo-system/`](demo-system) | storefront and payments (FastAPI), orders (Spring Boot 3.5, Java 21, HikariCP, Postgres), JSON logs with trace ids, Prometheus metrics with identical names across languages, six injectable fault types |
+| Demo system | [`demo-system/`](demo-system) | storefront and payments (FastAPI), orders (Spring Boot 4.0, Java 21, HikariCP, Postgres), JSON logs with trace ids, Prometheus metrics with identical names across languages, six injectable fault types |
 | MCP server | [`mcp-servers/`](mcp-servers/opspilot_mcp) | Official Python `mcp` SDK. `get_service_health`, `query_metric`, `search_logs`, `get_recent_deploys` (read-only) and `rollback_deploy` (destructive). Health covers Postgres too; its server metrics exist only in the simulated backend, and `query_metric` offers only what the backend serves. Live and simulated backends |
 | Agent | [`agent/`](agent/opspilot_agent) | LangGraph graph with a bounded investigation loop, a Pydantic-validated `Diagnosis`, and an `interrupt()`-based approval gate |
 | Benchmark | [`evals/`](evals) | 31 YAML scenarios (two with Postgres as the root cause and one database decoy, all three simulated only), runner, scorer, JSON and Markdown reports |
 | Agent API | [`api/`](api/opspilot_api) | FastAPI. Runs investigations in the background, streams them over Server-Sent Events, keeps pending approvals in a LangGraph SQLite checkpoint across restarts |
-| Dashboard | [`ui/`](ui) | Next.js App Router and TypeScript. Incident list, investigation timeline with the approval gate, approve and reject, demo fault injection, benchmark browser |
+| Dashboard | [`ui/`](ui) | Next.js App Router and TypeScript. Incident list, investigation timeline with the approval gate, approve and reject, demo fault injection, benchmark browser, keyboard shortcuts that only navigate (press `?`) |
 
 The full design, including the evaluation methodology, is in [docs/DESIGN.md](docs/DESIGN.md).
 
@@ -75,9 +75,10 @@ make eval-fake   # deterministic benchmark: simulated telemetry + playbook model
 ```
 
 [CI](.github/workflows/ci.yml) runs the same tests and benchmark for pushes to `main` and for pull
-requests, along with the dashboard's tests and the image builds. Its run on 2026-11-29 passed
-290 unit tests (5 integration tests skip without the stack), 80 agent API tests, 90 Vitest tests
-and 9 Playwright smoke tests (one desktop-only layout test skips in the phone project).
+requests, along with the dashboard's tests and the image builds. Its run on 2026-12-01 passed
+290 unit tests (5 integration tests skip without the stack), 80 agent API tests, 110 Vitest tests
+and 10 Playwright smoke tests (the desktop layout test and the keyboard test skip in the phone
+project).
 
 Run the demo system and investigate a real injected fault:
 

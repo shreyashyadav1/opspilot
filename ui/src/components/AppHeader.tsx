@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 
 import { AccessKey } from "./AccessKey";
 import { GateMark } from "./GateMark";
+import { KeyboardShortcuts } from "./KeyboardShortcuts";
 import { ModelIndicator } from "./ModelIndicator";
 import styles from "./AppHeader.module.css";
 
@@ -50,6 +51,7 @@ export function AppHeader() {
         </nav>
         <ModelIndicator />
         <AccessKey />
+        <KeyboardShortcuts />
       </div>
     </header>
   );

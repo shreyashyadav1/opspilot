@@ -103,6 +103,8 @@ export function StartInvestigationForm() {
             maxLength={200}
             required
             autoComplete="off"
+            data-shortcut-new-investigation=""
+            aria-keyshortcuts="n"
             aria-invalid={error?.startsWith("Describe") ? true : undefined}
           />
           <div className={styles.presets} role="group" aria-label="Common alerts">

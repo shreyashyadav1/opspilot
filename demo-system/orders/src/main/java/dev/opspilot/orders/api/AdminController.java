@@ -68,7 +68,7 @@ public class AdminController {
         try {
             settings.apply(update.version(), update.values() == null ? Map.of() : update.values());
         } catch (IllegalArgumentException e) {
-            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, e.getMessage());
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_CONTENT, e.getMessage());
         }
         return getConfig();
     }

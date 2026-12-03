@@ -1,0 +1,71 @@
+# Weekly version updates. Minor and patch updates arrive as one grouped pull request per
+# ecosystem and directory; each major update gets its own. Dependabot alerts and security
+# updates are repository settings, so they are not configured here.
+version: 2
+updates:
+  # The pins in pyproject.toml. Dependabot reads only *.txt and *.in requirement files, so it
+  # won't touch requirements.lock or requirements-runtime.lock, which CI and the agent API image
+  # install from. On a Dependabot branch, run `.venv/bin/pip install -e '.[dev]'`, `make lock`
+  # and `make lock-runtime`, and push the lockfiles before merging.
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      python-minor-and-patch:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: build
+      include: scope
+
+  # The Python demo services (storefront, payments, control-plane, loadgen).
+  - package-ecosystem: pip
+    directory: /demo-system/services
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      demo-services-minor-and-patch:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: build
+      include: scope
+
+  # The demo orders service (Spring Boot).
+  - package-ecosystem: maven
+    directory: /demo-system/orders
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      maven-minor-and-patch:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: build
+      include: scope
+
+  - package-ecosystem: npm
+    directory: /ui
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      npm-minor-and-patch:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: build
+      include: scope
+
+  # Keeps the SHA-pinned actions current; the version comment is updated with the SHA.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      actions-minor-and-patch:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: ci
+      include: scope
