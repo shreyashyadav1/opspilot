@@ -3,7 +3,6 @@ package dev.opspilot.orders.contract;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -15,6 +14,9 @@ import org.springframework.test.context.DynamicPropertySource;
  * in-memory database (H2 in PostgreSQL mode) and a stub payments service. The tests talk to it
  * over HTTP like its real clients and pin what they rely on: the HTTP and admin APIs, health,
  * metric names and labels, log lines and the failure modes. All subclasses share one context.
+ *
+ * <p>Spring Boot's test support turns metrics export and tracing off only when its
+ * spring-boot-micrometer-*-test modules are on the classpath; this module does not use them.
  */
 @SpringBootTest(
         webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
@@ -23,7 +25,6 @@ import org.springframework.test.context.DynamicPropertySource;
             "spring.datasource.username=sa",
             "spring.datasource.password="
         })
-@AutoConfigureObservability
 @ExtendWith(OutputCaptureExtension.class)
 abstract class ContractTestSupport {
 

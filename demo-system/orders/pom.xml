@@ -7,7 +7,7 @@
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>3.5.16</version>
+        <version>4.0.10</version>
         <relativePath/>
     </parent>
 
@@ -19,18 +19,22 @@
 
     <properties>
         <java.version>21</java.version>
-        <!-- Security patches over the versions that Spring Boot 3.5.16, the last open-source 3.5.x,
-             manages. Remove each override once the parent manages that version or a newer one. -->
-        <tomcat.version>10.1.62</tomcat.version>
-        <jackson-bom.version>2.21.9</jackson-bom.version>
+        <!-- Security patches over the versions that Spring Boot 4.0.10 manages. Remove each override
+             once the parent manages that version or a newer one. -->
+        <!-- 4.0.10 manages 42.7.14; 42.7.15 is the release with CVE-2026-134841 to -134848. -->
         <postgresql.version>42.7.15</postgresql.version>
-        <log4j2.version>2.25.5</log4j2.version>
     </properties>
 
     <dependencies>
         <dependency>
             <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-web</artifactId>
+            <artifactId>spring-boot-starter-webmvc</artifactId>
+        </dependency>
+        <dependency>
+            <!-- The auto-configured RestClient.Builder (and its http.client.requests observation),
+                 which PaymentsClient builds on. No longer part of the web starter. -->
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-restclient</artifactId>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -49,13 +53,21 @@
             <artifactId>micrometer-registry-prometheus</artifactId>
         </dependency>
         <dependency>
+            <!-- Micrometer Tracing over OpenTelemetry and its OTLP span export
+                 (management.opentelemetry.tracing.export.otlp.*). Not spring-boot-starter-opentelemetry:
+                 that also brings micrometer-registry-otlp, which pushes metrics over OTLP by default.
+                 Metrics stay on Prometheus, like the other services. -->
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-micrometer-tracing-opentelemetry</artifactId>
+        </dependency>
+        <dependency>
             <groupId>io.micrometer</groupId>
             <artifactId>micrometer-tracing-bridge-otel</artifactId>
         </dependency>
         <dependency>
-            <!-- Lets Spring Boot auto-configure OTLP/HTTP trace export (management.otlp.tracing.*)
-                 without a Java agent: lighter than attaching one, and this is the only service
-                 here on the JVM, so Micrometer Tracing is enough. -->
+            <!-- Lets Spring Boot export traces over OTLP/HTTP without a Java agent: lighter than
+                 attaching one, and this is the only service here on the JVM, so Micrometer Tracing
+                 is enough. -->
             <groupId>io.opentelemetry</groupId>
             <artifactId>opentelemetry-exporter-otlp</artifactId>
         </dependency>

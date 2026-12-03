@@ -47,7 +47,7 @@ into measured root-cause accuracy, tool-use precision, step counts, latency and 
 flowchart LR
     subgraph demo["demo-system (docker compose)"]
         LG[loadgen] -->|HTTP| SF["storefront<br/>FastAPI"]
-        SF -->|HTTP| OR["orders<br/>Spring Boot 3 / Java 21"]
+        SF -->|HTTP| OR["orders<br/>Spring Boot 4 / Java 21"]
         OR -->|JDBC, HikariCP| PG[("Postgres 16")]
         OR -->|HTTP| PAY["payments<br/>FastAPI"]
         CP["control-plane<br/>deploy registry + chaos API"]
@@ -120,7 +120,7 @@ per second: checkout, product listing, order lookup) so that metrics always have
 | Service | Stack | Host port | Notes |
 | --- | --- | --- | --- |
 | storefront | FastAPI | 8101 | Public API. `GET /products`, `POST /checkout`, `GET /orders/{id}` |
-| orders | Spring Boot 3.5, Java 21 | 8102 | Persists orders in Postgres (HikariCP, pool size 5), charges payments |
+| orders | Spring Boot 4.0, Java 21 | 8102 | Persists orders in Postgres (HikariCP, pool size 5), charges payments |
 | payments | FastAPI | 8103 | `POST /charges` |
 | control-plane | FastAPI | 8190 | Deploy registry (`/deploys`) and chaos API (`/chaos`) |
 | postgres | Postgres 16 | 5440 | Orders database |
@@ -562,7 +562,7 @@ Rules and caveats:
   - [x] CI workflow: lint, unit tests, deterministic benchmark, image builds
 - [x] **M2: Demo system**
   - [x] storefront and payments (FastAPI) with JSON logs, Prometheus metrics, trace propagation
-  - [x] orders (Spring Boot 3, Java 21) with Postgres, HikariCP and actuator metrics
+  - [x] orders (Spring Boot 4, Java 21) with Postgres, HikariCP and actuator metrics
   - [x] Control plane: deploy registry and chaos API with ground-truth records
   - [x] Five fault types, docker compose stack with Prometheus and a load generator
 - [x] **M3: MCP server and agent**
