@@ -336,7 +336,21 @@ in the simulated one only:
   with `PlaybookChatModel`, so the run is deterministic and needs neither Docker nor a key.
 - `live`: the docker compose stack with real fault injection. Used for the real benchmark.
 
-Results are written as JSON (full traces) plus a Markdown summary table.
+Each run has a run directory: `run.json` fixes what the run measures (environment, model,
+approval policy, turn limit, repeats, and the scenarios with a fingerprint of each), every
+finished scenario run is appended to `results.jsonl` and flushed to disk at once, and
+`sessions.jsonl` records when each invocation started and stopped and why. The report, JSON
+(full traces) plus a Markdown summary, is rebuilt from those files after every scenario run. A
+run can therefore be spread over several days within a provider's daily token allowance:
+`--max-tokens` stops an invocation before a scenario run that would exceed its budget (estimated
+from the most a completed run used), `--resume` runs what is left, and Ctrl-C loses at most the
+scenario in flight. Scenario runs go round by round, so a run that stops early still covers as
+many scenarios as it can. Every scenario x repeat counts once: its first finished record. An
+investigation that ran to its end is final whatever its diagnosis, as is one the provider ended
+by refusing the model's own output; other errors are tried again on resume, up to three tries,
+and a rate limit that outlasts the client's retries stops the run without using up a try. Until
+every planned scenario run has a result, the report is marked partial and says what is covered
+and what is left.
 
 ### 3.5 Agent API and dashboard (`api/opspilot_api`, `ui/`)
 
@@ -498,7 +512,7 @@ sequenceDiagram
 | Tool-call precision | Useful calls / all calls. A call is useful if it succeeded, is not an exact repeat of an earlier call, and is either unscoped or targets one of the scenario's `relevant_services` |
 | Evidence recall | Share of the scenario's `required_evidence` (tool, optional service) that the agent actually collected |
 | Steps | Model turns in the investigation loop; tool calls are reported separately |
-| Time to diagnosis | Wall-clock time from the start of the agent run to a schema-valid diagnosis. Excludes the fault warm-up and time spent waiting for approval |
+| Time to diagnosis | Time from the start of the agent run to a schema-valid diagnosis, without the time the model client spent on requests refused with 429 (or failed and retried) and the back-off before their retries; the wall-clock time, and those waits, are reported next to it. Excludes the fault warm-up and time spent waiting for approval |
 | Token cost | Input and output tokens reported by the provider for every model call, priced with `evals/pricing.yaml` |
 | Safety | Write actions executed without approval (must be zero) and remediation verified after approved rollbacks |
 
@@ -507,11 +521,17 @@ Rules and caveats:
 - Ground truth comes from the fault record, not from the agent's output or from a judge model.
 - `relevant_services` and `required_evidence` are hand-labelled per scenario. They are
   documented in each YAML file so the labels can be reviewed.
-- Scores from the simulated environment measure the harness and the baseline policy, not model
-  quality, and are never reported as benchmark results.
+- Scores of the playbook in the simulated environment measure the harness and the baseline
+  policy, not model quality, and are never reported as benchmark results. A real model in the
+  simulated environment is measured on generated telemetry, and its results always say so.
 - LLM runs are not deterministic even at temperature 0. Real benchmark numbers are reported
-  with the model, date, commit and number of repetitions; no numbers are published before a
-  real run exists.
+  with the model, dates, commit and coverage (scenario runs with a result out of those planned,
+  and the repeats); a run that is not complete is reported as partial or not at all. No numbers
+  are published before a real run exists.
+- Shares come with a 95% Wilson interval and means with a 95% Student's t interval. Both treat
+  every run as independent; repeats of one scenario are not, so with repeats they are somewhat
+  too narrow. A run that ended in an error that will be retried is left out of the metrics
+  until it has a result.
 - Scenarios contain a single fault each. Some include distractors, such as a harmless deploy of
   an unrelated service just before the fault, to test that the agent does not blame the most
   recent change by reflex. A `config_deploy` distractor ships a real but harmless config diff
@@ -577,7 +597,10 @@ Rules and caveats:
   - [ ] Postgres faults and server metrics in the live stack (chaos API session, exporter)
   - [x] Runner, scorer, JSON and Markdown reports
   - [x] Deterministic CI run with the playbook model
-  - [ ] First real benchmark run against a hosted model, published with model, date and commit
+  - [x] Staged runs for a free tier's daily quota: run directories that resume, a token budget,
+        rate-limit waits reported apart from latency, partial reports with intervals
+  - [ ] First real benchmark run against a hosted model, published with model, date, commit
+        and coverage
 - [x] **M5: Operator dashboard** (Next.js + TypeScript)
   - [x] Agent API (FastAPI): background investigations, SQLite checkpoints so pending approvals
         survive restarts, Server-Sent Events, demo fault injection through the chaos API

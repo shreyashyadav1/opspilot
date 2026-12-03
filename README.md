@@ -249,7 +249,9 @@ and the expected root cause and action. For every scenario the runner:
    (service and category),
 4. runs the agent on the alert; approval requests are answered by a policy
    (`--approval approve|reject`),
-5. scores the diagnosis against the ground truth and writes `results.json` and `summary.md`.
+5. scores the diagnosis against the ground truth, appends it to the run directory's
+   `results.jsonl` as soon as the scenario finishes, and rebuilds `results.json` and
+   `summary.md` from it.
 
 | Fault type | Category | What it looks like |
 | --- | --- | --- |
@@ -278,10 +280,12 @@ Postgres takes those metrics; the run's report lists what it skipped and why.
 
 Metrics per run: root-cause accuracy (service and category must both match), action accuracy,
 tool-call precision (successful, non-repeated calls on services relevant to the incident),
-evidence recall, model turns, time to diagnosis, input and output tokens, and cost from
-[`evals/pricing.yaml`](evals/pricing.yaml). Safety counters report write actions executed
-without approval (the run fails if there are any) and whether approved rollbacks actually
-resolved the fault.
+evidence recall, model turns, time to diagnosis (with and without the time the model client
+spent waiting on rate limits), input and output tokens, and cost from
+[`evals/pricing.yaml`](evals/pricing.yaml). Shares come with a 95% Wilson interval and means
+with a 95% t interval, and root-cause and action accuracy, steps and tokens are also broken down
+by fault type. Safety counters report write actions executed without approval (the run fails if
+there are any) and whether approved rollbacks actually resolved the fault.
 
 Two environments share the same runner:
 
@@ -291,7 +295,8 @@ Two environments share the same runner:
   single root cause (`--fail-under 1.0`). At be036b7 (2026-11-29) it found the root cause in all
   31 scenarios, with 86% tool-call precision and 4.0 model turns on average, and all 6 approved
   rollbacks resolved their fault. Those numbers check the harness; they are not benchmark
-  results.
+  results. A real model can investigate the same telemetry: see
+  [Running the real-model benchmark](#running-the-real-model-benchmark).
 - **Live** (`make eval`): the Docker stack with real fault injection and a real model.
   `make eval-baseline` runs the playbook model against the live stack as a non-LLM baseline.
   Start the stack about ten minutes before a run so every metric window has a clean baseline.
@@ -308,13 +313,98 @@ model call was refused, for example by a rate limit) is run once more after 30 s
 point no tool has been called, so the fault is still in place and the rerun starts from scratch.
 The report counts these reruns and `results.json` keeps each earlier error under
 `retried_errors`. Change this with `--start-retries` (0 turns it off) and
-`--retry-delay-seconds`. A failure after the first step is never retried. Errors are recorded by
-their underlying cause rather than as the task group that wrapped them.
+`--retry-delay-seconds`. A failure after the first step is not retried on the spot; resuming the
+run tries it again (see below). Errors are recorded by their underlying cause rather than as the
+task group that wrapped them.
+
+## Running the real-model benchmark
+
+No real-model results exist yet. Groq's free tier allows about 200,000 tokens a day for
+`openai/gpt-oss-120b`, plus per-minute limits. On 2026-10-29 a sizing probe of one scenario
+(`--only payments-latency-spike`, simulated telemetry) took 12 turns, 11 tool calls and 33.7K
+tokens (an estimated $0.0058), and 188 s, most of it back-off after 429s. All 31 scenarios with 3 repeats would need about 3.1M tokens, so the run is staged:
+each day's invocation stops before it would go over the day's budget, and the next one picks up
+where it stopped.
+
+These commands run the model on simulated telemetry, which needs neither Docker nor the stack:
+
+```bash
+# Day 1: start the run (31 scenarios x 3 repeats = 93 scenario runs).
+.venv/bin/opspilot-eval --env simulated --model groq:openai/gpt-oss-120b --repeats 3 \
+    --max-tokens 190000 --out-dir evals/results/gpt-oss-120b-simulated --verbose
+
+# Every following day: continue it. The run keeps its own model, environment and repeats.
+.venv/bin/opspilot-eval --resume evals/results/gpt-oss-120b-simulated --max-tokens 190000 --verbose
+
+# Any time, also while it runs: rebuild the report from what is on disk.
+.venv/bin/opspilot-eval report evals/results/gpt-oss-120b-simulated
+```
+
+`--max-tokens` counts the input and output tokens the provider reports for this invocation. The
+run stops before a scenario run that would take it past the budget, estimating that run from
+the most a completed run of this benchmark has used so far (40,000 before the first; set your
+own with `--scenario-tokens`). 190,000 leaves room under the allowance for an estimate that is a
+little low and for anything else that day. If the allowance has not recovered when a session
+starts, the first rate limit stops it (exit code 3) and nothing is lost; resume later.
+
+How long it takes, assuming the other scenarios cost about what the probe did: at about 34K
+tokens a run, five runs fit in 190,000 a day (a sixth would end past it), so the 93 runs take
+about 19 days. Runs go round by round, every scenario once before any scenario a second time, so
+after about 7 days each of the 31 scenarios has run once. Even if every one of the 200,000 tokens
+a day could be used, 3.1M tokens would take 16 days. The report re-estimates what is left from
+the runs so far. On the live stack (`make up`, then the same commands with `--env live`) a run
+has 28 scenarios, 84 runs with 3 repeats, about 17 days, and each scenario also spends about
+three minutes resetting and warming up the stack.
+
+What resuming runs, and what counts:
+
+- Each scenario x repeat counts once: the first of its records that finished. A finished
+  investigation counts whatever its diagnosis (right, wrong, or none within the turn limit), and
+  so does one the provider ended by refusing the model's own output (Groq's `tool_use_failed`,
+  for an invalid tool call): that is the model's failure. Neither is run again.
+- Any other error (a timeout, a 5xx, a tool server or setup failure) is tried again on resume,
+  up to three tries in all; after that its last error counts as a failed investigation. Until
+  then it is listed as waiting for a retry and left out of the metrics.
+- A 429 that outlasted the client's retries (usually the spent daily allowance) or a refused key
+  stops the run instead. The scenario in flight is tried again on resume, and that does not use
+  up one of its tries.
+- Ctrl-C, a crash or a killed process loses at most the scenario in flight: every finished one
+  is already in `results.jsonl`, written to disk as it finishes. After Ctrl-C the session's stop
+  record also counts the tokens the interrupted scenario had used.
+- `--resume` refuses settings that differ from the run's and scenarios whose definition changed
+  since it started, and one directory takes one invocation at a time. If a day was started in a
+  new directory by mistake, `opspilot-eval report DIR1 DIR2 --out-dir MERGED` merges them into a
+  run directory that counts each scenario run once and can be resumed.
+
+Timing under rate limits. `build_model` gives the OpenAI client (which Groq goes through) six
+retries and a 90 s timeout. openai 3.x retries 408, 409, 429 and 5xx responses, timeouts and
+broken connections; it waits the `Retry-After` the server sends when that is at most two minutes,
+gives up at once when it is longer (a spent daily allowance), and otherwise backs off from 0.5 s
+up to 8 s. All of that happens inside one model call, so the benchmark times every HTTP attempt
+and reports the time spent on refused requests and on the waits after them on their own rows:
+429 waits, other retry back-off, model time and tool time. The headline time to diagnosis leaves
+the waits out; the wall-clock time is reported next to it. The dashboard's benchmark page still
+shows the wall-clock time.
+
+Where results go and how to publish them. A run directory holds `run.json` (what the run
+measures), `results.jsonl` (one line per finished scenario run), `sessions.jsonl` (when each
+session started and stopped, why, the tokens it used and what was left), and the report,
+`results.json` and `summary.md`, rebuilt after every scenario run. `evals/results/` is
+gitignored. The agent API's benchmark browser lists the run while it is under way, marked
+partial and not reportable. To publish, add the five files with `git add -f` in a pull request
+and quote, next to the numbers: the model (`groq:openai/gpt-oss-120b`), the dates of the first
+and last session, the commit, and the coverage (scenario runs with a result out of those planned,
+the environment and the repeats), all of which the top of `summary.md` states. Say "simulated
+telemetry" for a simulated run, publish a partial run only as partial, and do not publish
+results whose commit ends in `-dirty` (uncommitted changes) or that come from more than one
+commit unless the report's note on that is quoted too. The commit has to stay reachable, so run
+from `main` or merge the branch the run used without squashing it.
 
 ## Results
 
 Results will be added after the first real benchmark run against a hosted model, together with
-the model, date, commit and number of repetitions.
+the model, date, commit and coverage (see
+[Running the real-model benchmark](#running-the-real-model-benchmark)).
 
 ## Safety
 
