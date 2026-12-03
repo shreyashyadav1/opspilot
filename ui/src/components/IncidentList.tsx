@@ -45,6 +45,7 @@ function Row({ item, now }: { item: InvestigationSummary; now: number }) {
         <Link
           href={`/investigations/${item.id}`}
           className={styles.link}
+          data-shortcut-row=""
           aria-describedby={`${item.id}-meta`}
         >
           {item.alert.title}

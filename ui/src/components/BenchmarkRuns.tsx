@@ -28,7 +28,11 @@ function RunRow({ run }: { run: BenchmarkRun }) {
     <li className={styles.run}>
       <div className={styles.runHead}>
         <h2 className={styles.runTitle}>
-          <Link href={`/benchmarks/${encodeURIComponent(run.id)}`} className={styles.runLink}>
+          <Link
+            href={`/benchmarks/${encodeURIComponent(run.id)}`}
+            className={styles.runLink}
+            data-shortcut-row=""
+          >
             {run.model.label}
           </Link>
         </h2>

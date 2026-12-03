@@ -1,0 +1,122 @@
+/* Header button that opens the shortcut list. Keyboards belong to laptops, so it is hidden on
+   narrow, touch-sized screens. */
+.trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-m);
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+}
+
+.trigger:hover {
+  color: var(--ink);
+  background: var(--panel);
+}
+
+@media (max-width: 720px), (pointer: coarse) {
+  .trigger {
+    display: none;
+  }
+}
+
+.backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-dialog);
+  display: grid;
+  place-items: center;
+  padding: var(--gutter);
+  background: oklch(0.15 0.006 333 / 0.72);
+}
+
+.dialog {
+  width: min(100%, 30rem);
+  max-height: calc(100dvh - 2 * var(--gutter));
+  overflow-y: auto;
+  padding: var(--space-5);
+  background: var(--panel);
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius-l);
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+.title {
+  font-size: var(--text-lg);
+}
+
+.close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  margin-right: calc(var(--space-2) * -1);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-m);
+  background: transparent;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+
+.close:hover {
+  color: var(--ink);
+  background: var(--panel-2);
+}
+
+.intro {
+  margin-top: var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--ink-2);
+}
+
+.list {
+  margin: var(--space-4) 0 0;
+  display: grid;
+}
+
+.item {
+  display: grid;
+  grid-template-columns: 7.5rem minmax(0, 1fr);
+  gap: var(--space-4);
+  align-items: baseline;
+  padding: var(--space-2) 0;
+  border-top: 1px solid var(--rule);
+}
+
+.keys {
+  white-space: nowrap;
+}
+
+.then {
+  font-size: var(--text-xs);
+  color: var(--ink-3);
+}
+
+.key {
+  display: inline-block;
+  min-width: 1.75em;
+  padding: 1px var(--space-2);
+  text-align: center;
+  color: var(--ink);
+  background: var(--sunk);
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius-s);
+}
+
+.description {
+  margin: 0;
+  font-size: var(--text-sm);
+}
