@@ -23,6 +23,11 @@
              once the parent manages that version or a newer one. -->
         <!-- 4.0.10 manages 42.7.14; 42.7.15 is the release with CVE-2026-134841 to -134848. -->
         <postgresql.version>42.7.15</postgresql.version>
+        <!-- 4.0.10 manages 1.55.0, open to quadratic tracestate parsing (GHSA-ccrj-gw8r-854m, fixed
+             in 1.67.0) and unbounded baggage (GHSA-rcgg-9c38-7xpx, fixed in 1.62.0). Micrometer
+             Tracing 1.6 is built against 1.55 and uses only stable OpenTelemetry artifacts, which
+             keep binary compatibility within 1.x. -->
+        <opentelemetry.version>1.68.0</opentelemetry.version>
     </properties>
 
     <dependencies>
