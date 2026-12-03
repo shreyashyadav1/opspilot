@@ -8,7 +8,7 @@ import org.springframework.core.NestedExceptionUtils;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpStatusCodeException;
-import org.springframework.web.client.ResourceAccessException;
+import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClient;
 
 /**
@@ -59,7 +59,10 @@ public class PaymentsClient {
                     .addKeyValue("http_status", e.getStatusCode().value())
                     .log("Call to payments returned HTTP {}: POST /charges", e.getStatusCode().value());
             throw new PaymentException("payments returned HTTP " + e.getStatusCode().value(), e);
-        } catch (ResourceAccessException e) {
+        } catch (RestClientException e) {
+            // Not only ResourceAccessException: SimpleClientHttpRequestFactory reads the status line
+            // lazily, so a read timeout surfaces while the body is extracted, as a plain
+            // RestClientException caused by SocketTimeoutException.
             Throwable cause = NestedExceptionUtils.getMostSpecificCause(e);
             String kind = cause instanceof java.net.SocketTimeoutException ? "timed out" : "failed";
             log.atError()
