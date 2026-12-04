@@ -1,8 +1,8 @@
 # Runtime dependencies of the Python demo services (storefront, payments, control-plane, loadgen).
-fastapi==0.141.1
-uvicorn[standard]==0.53.0
-httpx==0.28.1
-pydantic==2.13.5
+fastapi==0.165.0
+uvicorn[standard]==0.55.0
+httpx==0.29.0
+pydantic==2.14.4
 prometheus-client==0.26.0
 opentelemetry-api==1.45.2
 opentelemetry-sdk==1.45.2
