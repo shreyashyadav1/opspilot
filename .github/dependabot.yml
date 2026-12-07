@@ -15,6 +15,11 @@ updates:
     groups:
       python-minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      # langchain-mcp-adapters 0.3.2 (the latest) requires mcp<2. Drop this once a release
+      # supports mcp 2.
+      - dependency-name: mcp
+        update-types: [version-update:semver-major]
     commit-message:
       prefix: build
       include: scope
