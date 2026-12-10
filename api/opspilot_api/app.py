@@ -142,6 +142,9 @@ def create_app(
         version="0.1.0",
         description="Run incident investigations and decide on the actions they propose.",
         lifespan=lifespan,
+        # Spans come from the provider passed in above; FastAPI's own request spans would use the
+        # global one and become parents of every investigation span.
+        telemetry={"tracing": False},
     )
 
     # Set here rather than in the lifespan so a bad key list fails before anything starts.
