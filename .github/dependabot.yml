@@ -3,12 +3,20 @@
 # updates are repository settings, so they are not configured here.
 version: 2
 updates:
-  # The pins in pyproject.toml. Dependabot reads only *.txt and *.in requirement files, so it
-  # won't touch requirements.lock or requirements-runtime.lock, which CI and the agent API image
-  # install from. On a Dependabot branch, run `.venv/bin/pip install -e '.[dev]'`, `make lock`
-  # and `make lock-runtime`, and push the lockfiles before merging.
+  # The pins in pyproject.toml and the Python demo services (storefront, payments,
+  # control-plane, loadgen) share one entry and one group, so a shared package such as
+  # OpenTelemetry moves in both places in a single pull request. requirements.lock installs
+  # both files, so pins that differ between them do not resolve, and separate pull requests
+  # could not be merged one at a time.
+  #
+  # Dependabot reads only *.txt and *.in requirement files, so it won't touch requirements.lock
+  # or requirements-runtime.lock, which CI and the agent API image install from. On a
+  # Dependabot branch, run `.venv/bin/pip install -e '.[dev]'`, `make lock` and
+  # `make lock-runtime`, and push the lockfiles before merging.
   - package-ecosystem: pip
-    directory: /
+    directories:
+      - /
+      - /demo-system/services
     schedule:
       interval: weekly
     open-pull-requests-limit: 3
@@ -20,19 +28,6 @@ updates:
       # supports mcp 2.
       - dependency-name: mcp
         update-types: [version-update:semver-major]
-    commit-message:
-      prefix: build
-      include: scope
-
-  # The Python demo services (storefront, payments, control-plane, loadgen).
-  - package-ecosystem: pip
-    directory: /demo-system/services
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 3
-    groups:
-      demo-services-minor-and-patch:
-        update-types: [minor, patch]
     commit-message:
       prefix: build
       include: scope
