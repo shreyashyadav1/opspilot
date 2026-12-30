@@ -36,6 +36,11 @@ jobs:
           pip install -r requirements.lock
           pip install --no-deps -e .
 
+      # Dependabot bumps pyproject.toml but not the lockfile, so without this a bump would be
+      # tested against the old pins and still pass.
+      - name: Check requirements.lock satisfies pyproject.toml
+        run: pip check
+
       - name: Lint
         run: |
           ruff check .
@@ -113,6 +118,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.lock
           pip install --no-deps -e .
+
+      # Dependabot bumps pyproject.toml but not the lockfile, so without this a bump would be
+      # tested against the old pins and still pass.
+      - name: Check requirements.lock satisfies pyproject.toml
+        run: pip check
 
       - name: API tests (approval flow, rejection, restarts, one run against the real MCP server)
         run: pytest tests/api -v

@@ -11,12 +11,14 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 
+from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from opspilot_agent.llm.fake import ScriptedChatModel
 from opspilot_api.app import create_app
+from opspilot_observability.tracing import configure
 from tests.api.support import TERMINAL, BlockingTools, FakeTools, build_app, script, serve, wait_for
 
 ALERT = {"alert": "Checkout error rate above SLO", "target": "storefront", "firing_minutes": 4}
@@ -171,3 +173,25 @@ async def test_a_run_resumed_after_a_restart_joins_the_original_trace(settings):
     recovered = _named(spans, "investigation.recover")
     assert recovered.attributes["opspilot.resumes"] == 1
     assert "investigation" not in [s.name for s in spans]
+
+
+async def test_fastapi_records_no_request_spans_of_its_own(settings, tools):
+    # FastAPI 0.165+ traces every request once a global tracer provider exists, which the
+    # entry points install through configure(). Those spans would become the parents of each
+    # investigation span, and an exporter given only the API's provider would see orphans.
+    configure("opspilot-agent-api-test")
+    global_provider = trace.get_tracer_provider()
+    assert isinstance(global_provider, TracerProvider)
+    global_spans = InMemorySpanExporter()
+    global_provider.add_span_processor(SimpleSpanProcessor(global_spans))
+
+    provider, exporter = _provider()
+    async with serve(build_app(settings, tools, "escalate", tracer_provider=provider)) as c:
+        assert (await c.get("/health")).status_code == 200
+        investigation_id = (await c.post("/investigations", json=ALERT)).json()["id"]
+        done = await wait_for(c, investigation_id, TERMINAL)
+
+    recorded = global_spans.get_finished_spans() + exporter.get_finished_spans()
+    assert "fastapi" not in {s.instrumentation_scope.name for s in recorded}
+    _assert_one_connected_trace(exporter.get_finished_spans(), done["trace_id"])
+    global_spans.shutdown()
