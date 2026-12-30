@@ -53,6 +53,12 @@ updates:
     groups:
       npm-minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      # The dashboard runs on Node 24 (CI, the node:24-alpine image). Types from a newer
+      # major would let code that needs a newer Node typecheck. Move this together with
+      # the Node version.
+      - dependency-name: "@types/node"
+        update-types: [version-update:semver-major]
     commit-message:
       prefix: build
       include: scope
